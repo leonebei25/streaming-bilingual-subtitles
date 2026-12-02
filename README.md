@@ -286,6 +286,88 @@ Both come from the `punctuation-models` release; `scripts/check_punct.py`
 loads one and prints its per-call latency. Punctuation adds marks to a caption;
 it does not change where the caption starts or ends.
 
+## Deploying to the Jetson
+
+The Jetson is treated as fully offline: code, weights *and* aarch64 wheels all
+travel in one tarball, and nothing is downloaded there. Wheel-building happens
+on Windows with `pack_wheels.ps1`, which asks pip for exactly the Jetson's
+platform (`--platform manylinux*_aarch64 --python-version 310 --abi cp310
+--abi abi3 --only-binary=:all:`) and writes `vendor\wheels`.
+
+    .\pack_wheels.ps1               # -> vendor\wheels  (~300 MB, aarch64)
+    .\deploy_to_jetson.ps1          # pack, upload, verify, unpack
+
+The tarball (`dist\subtitles_deploy.tar.gz`, ~450-550 MB) carries the code, the
+CT2 MT model (80 MB), the Kroko ASR model (68 MB), the punctuation model
+(36 MB) and the wheels. Upload is chunked at <=32 MB because a single scp of
+this size dies with "Connection reset" on the USB NCM link; every part is
+retried, size-checked, and the reassembled file is verified with `gzip -t` plus
+a SHA-256 comparison before extracting into `/home/nvidia/LeiBei`.
+
+    .\deploy_to_jetson.ps1 -SkipPack                         # reuse the dist tarball
+    .\deploy_to_jetson.ps1 -PartMB 16                        # flakier link
+    .\deploy_to_jetson.ps1 -HostSpec 'nvidia@192.168.55.1'   # IPv4 or WiFi
+    .\pack_wheels.ps1 -PyTag 38                              # JetPack 5 (Python 3.8)
+
+The target defaults to `nvidia@[fe80::1%<ifIndex>]` of the adapter whose
+description matches NCM/RNDIS/USB Ethernet; passwordless login is installed on
+first run (one password prompt). Then, on the Jetson:
+
+    cd /home/nvidia/LeiBei
+    ./scripts/jetson_setup.sh deps-offline   # venv + wheels, pip --no-index
+    ./scripts/jetson_setup.sh check
+    ./run_mic.sh
+
+The Jetson never opens a window. Every finished caption is printed to stdout
+as one plain block: the time range it covers, the English sentence, and the
+Chinese translation underneath, wrapped to the terminal width. Nothing is
+animated and nothing is redrawn in place, so the text stays in the scrollback,
+in tmux and in `tee` logs exactly as it was printed.
+
+    PCM_SOURCE=alsa_input.usb-<card>.monitor ./run_mic.sh monitor \
+        --punct-model models/sherpa-onnx-online-punct-en-2024-08-06
+
+    ./run_mic.sh mic                 # microphone: PulseAudio's default source
+    ./run_mic.sh monitor --headless  # same lines; never touches the GUI
+    ./run_mic.sh monitor --save runs/jetson_live.txt   # + a copy on disk
+
+`mic` exists because the Jetson has no PortAudio: it resolves the capture
+source from `PCM_SOURCE`, then `pactl get-default-source`, then the first
+`alsa_input.*`, and feeds it through `parec` exactly like `monitor` does.
+Bare `./run_mic.sh` takes that path automatically when PortAudio is missing.
+
+Example output (wrapped at 60 columns):
+
+    00:12.34-00:15.80  Call that a win because the Nasdaq was
+                       down more than four percent, and the
+                       Federal Reserve held rates steady
+                       through the summer.
+                       这叫胜利，因为纳斯达克下跌了超过百分之
+                       四，而且美联储维持利率不变。
+
+`b_line/term.py` (pure standard library) does the formatting: timestamps in
+`mm:ss.cc`, wrapping by terminal columns (a CJK character counts as two), and
+continuation lines indented under the sentence so a long segment never runs
+off the right edge. The draft (the sentence still being spoken) is not shown
+in the terminal -- only finalized captions appear, which keeps the output
+clean for logs.
+
+The cv2 window is still available for a desktop session
+(`scripts/live_demo.py --video ...`). Without `--headless` on a machine with
+no display, OpenCV's Qt build does not raise a Python error -- it calls
+`qFatal()` and the process is aborted (`Aborted (core dumped)`), which also
+kills the `parec` feeder with a broken pipe. `live_demo.py` detects that case
+(empty `DISPLAY`, or a `:N` with no `/tmp/.X11-unix/XN`) and falls back to
+headless with a warning. To see the window, start the demo from the Jetson's
+own desktop session, over VNC (`vino`, after a local login), or with
+`ssh -X`.
+
+`deps-offline` needs no network and no apt: `opencv-python` ships manylinux
+aarch64 wheels, and the venv is created *without* `--system-site-packages` so
+the stale system numpy/torch/transformers copies under `/usr/local` and
+`~/.local` stay invisible. Only `--mt opus` is unavailable there (no torch);
+`--mt auto` picks CT2.
+
 ## Next steps
 
   * C chain: `a_line/enhance/dataset.py`, `model.py`, `train.py`, `dnn.py`
