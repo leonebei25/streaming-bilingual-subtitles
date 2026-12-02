@@ -16,6 +16,7 @@ audio, so the receiver only ever operates on data it actually received.
 from __future__ import annotations
 
 import collections
+import os
 import sys
 import threading
 import time
@@ -405,6 +406,27 @@ class StreamingFrameSource(FrameSource):
         return out
 
 
+def describe_input_devices() -> None:
+    """Print every PortAudio input device as ``idx in=N rate [hostapi] name``.
+
+    Shared by ``run_pipeline.py --mic-list`` and ``live_demo.py --mic-list`` so
+    the index printed here is exactly what ``--mic-device`` accepts. Raises if
+    sounddevice / PortAudio is missing; callers turn that into a message.
+    """
+    import sounddevice as sd
+
+    apis = sd.query_hostapis()
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_input_channels"] <= 0:
+            continue
+        api = apis[d["hostapi"]]["name"] if d["hostapi"] < len(apis) else "?"
+        try:
+            rate = f"{float(d.get('default_samplerate', 0)):.0f} Hz"
+        except Exception:  # noqa: BLE001
+            rate = "?"
+        print(f"{i:3d}  in={d['max_input_channels']}  {rate:>9}  [{api}]  {d['name']}")
+
+
 class MicFrameSource(StreamingFrameSource):
     """Live microphone capture through ``sounddevice``.
 
@@ -547,9 +569,21 @@ class PcmStreamSource(StreamingFrameSource):
         self._thread.start()
 
     def _pump(self) -> None:
+        # Read the raw file descriptor when there is one. A daemon thread
+        # parked inside BufferedReader.read() still holds the buffer lock at
+        # interpreter shutdown, and CPython 3.10 then aborts with
+        # "Fatal Python error: _enter_buffered_busy". os.read takes no such
+        # lock, so a blocked reader is harmless when the process exits.
+        try:
+            fileno = self._stream.fileno()
+        except Exception:  # noqa: BLE001 - non-file streams (BytesIO, sockets)
+            fileno = None
         try:
             while True:
-                raw = self._stream.read(self._read_bytes)
+                if fileno is not None:
+                    raw = os.read(fileno, self._read_bytes)
+                else:
+                    raw = self._stream.read(self._read_bytes)
                 if not raw:
                     break
                 if len(raw) % 2:            # keep sample alignment across reads

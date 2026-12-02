@@ -1,0 +1,25 @@
+# Jetson (aarch64) runtime for the OFFLINE bundle.
+#
+# Nothing here is downloaded on the Jetson: pack_wheels.ps1 fetches these for
+# cp310 / manylinux aarch64 into vendor/wheels, and jetson_setup.sh installs
+# them with `pip install --no-index --find-links vendor/wheels`.
+#
+# Kept out on purpose:
+#   torch          - the OpusMT backend needs it; the Jetson uses CT2
+#                    (models/opus-mt-en-zh-ct2) instead. `--mt opus` will not
+#                    work there, `--mt auto`/`ct2` will.
+#   sacremoses     - transformers only imports it (with a warning) inside
+#                    MarianTokenizer's MosesPunctNormalizer path, which the
+#                    CT2 backend never calls.
+#   numpy pin      - the old `numpy<2` pin existed because apt python3-opencv
+#                    was built against numpy 1.x. With the PyPI opencv wheel
+#                    the resolver below picks a consistent set.
+numpy
+scipy
+pillow
+opencv-python
+sounddevice
+sherpa-onnx>=1.10,<3
+transformers
+sentencepiece
+ctranslate2>=4.0

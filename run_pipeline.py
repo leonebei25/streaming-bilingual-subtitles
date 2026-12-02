@@ -37,6 +37,7 @@ from b_line.sources import (
     PcmStreamSource,
     SyntheticFrameSource,
     WavFrameSource,
+    describe_input_devices,
 )
 
 # Demo transcript used by --synth
@@ -73,19 +74,8 @@ def build_source(args, cfg, loss):
     """Return (source, script_entries, references) for the requested input."""
     if args.mic_list:
         try:
-            import sounddevice as sd
-            apis = sd.query_hostapis()
-            for i, d in enumerate(sd.query_devices()):
-                if d["max_input_channels"] <= 0:
-                    continue
-                api = apis[d["hostapi"]]["name"] if d["hostapi"] < len(apis) else "?"
-                try:
-                    rate = f"{float(d.get('default_samplerate', 0)):.0f} Hz"
-                except Exception:
-                    rate = "?"
-                print(f"{i:3d}  in={d['max_input_channels']}  {rate:>9}  "
-                      f"[{api}]  {d['name']}")
-        except Exception as exc:
+            describe_input_devices()
+        except Exception as exc:  # noqa: BLE001
             raise SystemExit(f"cannot list audio devices: {exc}")
         raise SystemExit(0)
 

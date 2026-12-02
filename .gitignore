@@ -29,6 +29,13 @@ video_test/
 # Generated run reports
 run*.json
 
+# Jetson deployment packages (pack_deploy.ps1 / deploy_to_jetson.ps1)
+dist/
+*.part[0-9][0-9][0-9].bin
+
+# Offline aarch64 wheels for the Jetson (pack_wheels.ps1)
+vendor/
+
 # Editor / OS
 .idea/
 .vscode/
