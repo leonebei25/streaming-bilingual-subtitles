@@ -68,6 +68,16 @@ MIN_HOLD_S = 1.8
 MAX_HOLD_S = 6.5
 ROLL_CHARS = 240   # longest unfinished sentence shown on the live line
 
+# --quiet: banners, warnings and end-of-run stats are dropped, so stdout is
+# nothing but the timestamped caption blocks (and --save gets the same text).
+_QUIET = False
+
+
+def say(*args, **kwargs):
+    """Status text for the terminal. Captions never go through here."""
+    if not _QUIET:
+        print(*args, **kwargs)
+
 
 class TimedASR:
     """Pass-through wrapper that reports recogniser throughput.
@@ -207,7 +217,7 @@ def extract_audio(video: str) -> str:
     tmp = tempfile.mkdtemp(prefix="live_demo_")
     atexit.register(lambda: shutil.rmtree(tmp, ignore_errors=True))
     out = str(Path(tmp) / "audio_16k.wav")
-    print(f"extracting audio from {video} ...")
+    say(f"extracting audio from {video} ...")
     proc = subprocess.run(
         [ffmpeg, "-v", "error", "-y", "-i", video, "-vn",
          "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", out],
@@ -319,6 +329,9 @@ def build_parser():
     ap.add_argument("--font", help="CJK font path")
     ap.add_argument("--debug", action="store_true",
                     help="print ASR throughput and event lag every 2 s")
+    ap.add_argument("--quiet", action="store_true",
+                    help="print nothing but the timestamped caption blocks "
+                         "(no banners, warnings or end-of-run stats)")
     ap.add_argument("--show-draft", action="store_true",
                     help="deprecated and ignored: the live words are now part of "
                          "the caption itself")
@@ -823,16 +836,16 @@ def build_mt(args):
         elif local.is_dir():
             choice, model = "opus", str(local)
         else:
-            print("translation: off -- no local MT model at "
+            say("translation: off -- no local MT model at "
                   "models/opus-mt-en-zh-ct2 or models/opus-mt-en-zh; "
                   "the Chinese line needs --mt ct2 --mt-model <dir>")
             return NullMT()
 
     if choice == "none":
-        print("translation: off -- the transcript will be English-only")
+        say("translation: off -- the transcript will be English-only")
         return NullMT()
     if choice == "identity":
-        print("translation: identity -- no Chinese text will be produced")
+        say("translation: identity -- no Chinese text will be produced")
         return IdentityMT()
 
     if choice == "ct2":
@@ -847,10 +860,10 @@ def build_mt(args):
                 use_context=args.mt_context,
             )
         except Exception as exc:
-            print(f"translation: off -- CT2MT could not load ({exc}). "
+            say(f"translation: off -- CT2MT could not load ({exc}). "
                   "The transcript will be English-only.")
             return NullMT()
-        print(f"translation: ct2 {model} on {mt.device} "
+        say(f"translation: ct2 {model} on {mt.device} "
               f"({mt.compute_type}, beam={mt.beam_size}); torch not used")
         return mt
 
@@ -863,21 +876,23 @@ def build_mt(args):
             num_beams=args.mt_beams,
         )
     except Exception as exc:
-        print(f"translation: off -- OpusMT could not load ({exc}). "
+        say(f"translation: off -- OpusMT could not load ({exc}). "
               "The transcript will be English-only.")
         return NullMT()
 
     device = getattr(mt, "_device", "?")
-    print(f"translation: opus {model} on {device}; each finalized English "
+    say(f"translation: opus {model} on {device}; each finalized English "
           "line gets its Chinese translation underneath")
     if device == "cpu":
-        print("  note: translating on CPU blocks the pipeline for the length of "
+        say("  note: translating on CPU blocks the pipeline for the length of "
               "each sentence; use --mt ct2 (int8, no torch) or --mt-device cuda")
     return mt
 
 
 def main(argv=None):
+    global _QUIET
     args = build_parser().parse_args(argv)
+    _QUIET = bool(args.quiet)
     if args.mic_list:
         try:
             describe_input_devices()
@@ -944,10 +959,10 @@ def main(argv=None):
             provider=args.asr_provider,
             decoding_method=args.decoding_method,
         )
-        print(f"asr: {Path(model_dir).name} ({args.decoding_method})")
-    asr = TimedASR(asr, quiet=not args.debug)
+        say(f"asr: {Path(model_dir).name} ({args.decoding_method})")
+    asr = TimedASR(asr, quiet=not args.debug or args.quiet)
     if args.asr == "sherpa":
-        print(f"endpoint: {'on' if cfg.enable_endpoint_detection else 'off'} "
+        say(f"endpoint: {'on' if cfg.enable_endpoint_detection else 'off'} "
               f"(rule1 {cfg.rule1_min_trailing_silence * 1000:.0f} ms, "
               f"rule2 {cfg.rule2_min_trailing_silence * 1000:.0f} ms, "
               f"rule3 {cfg.rule3_min_utterance_length:.0f} s)")
@@ -958,7 +973,7 @@ def main(argv=None):
         punct = PunctRestorer(args.punct_model)
         cfg.punct_model = punct.describe()
     if args.semantic_cuts:
-        print(f"semantic cuts: on (lookahead {cfg.semantic_lookahead_words} words, "
+        say(f"semantic cuts: on (lookahead {cfg.semantic_lookahead_words} words, "
               f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars)")
     # The recognizer emits no punctuation. With no punctuation model installed,
     # each committed sentence gets a full stop and nothing else -- commas
@@ -1025,7 +1040,7 @@ def main(argv=None):
         video_dur = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0) / fps
         audio_dur = float(getattr(source, "duration_sec", 0.0) or 0.0)
         if video_dur and audio_dur and abs(video_dur - audio_dur) > 1.0:
-            print(f"warning: video is {video_dur:.1f}s but audio is {audio_dur:.1f}s")
+            say(f"warning: video is {video_dur:.1f}s but audio is {audio_dur:.1f}s")
 
     font_path = find_cjk_font(args.font)
     # A transcript needs room: about 60% of the video height, within reason.
@@ -1036,7 +1051,7 @@ def main(argv=None):
     printer = LinePrinter()
     display = not args.headless
     if display and not has_display():
-        print("warning: no usable X display (DISPLAY is unset, or its X "
+        say("warning: no usable X display (DISPLAY is unset, or its X "
               "server socket is missing) -- Qt cannot open a window, so only "
               "the timestamped captions are printed to stdout.\n"
               "         (run on the local desktop or over VNC/X11 to see the "
@@ -1056,20 +1071,20 @@ def main(argv=None):
             # Wheel events arrive per window, so the panel owns the callback.
             cv2.setMouseCallback("transcript", panel.on_mouse)
         except cv2.error:
-            print("warning: this OpenCV build has no GUI backend; "
+            say("warning: this OpenCV build has no GUI backend; "
                   "printing captions only")
             display = False
             panel = None
         if display and font_path is None:
-            print("warning: no CJK font found; the transcript window will show "
+            say("warning: no CJK font found; the transcript window will show "
                   "English only")
     if has_video:
-        print(f"video {width}x{height} @ {fps:.2f} fps, audio clock starts now")
+        say(f"video {width}x{height} @ {fps:.2f} fps, audio clock starts now")
     elif not display:
-        print(f"live captions: {cfg.sample_rate} Hz input, one timestamped "
+        say(f"live captions: {cfg.sample_rate} Hz input, one timestamped "
               f"block per sentence on stdout (Ctrl-C to stop)")
     else:
-        print(f"live caption window {width}x{panel_h}; press q/Esc to stop")
+        say(f"live caption window {width}x{panel_h}; press q/Esc to stop")
 
     captions = CaptionQueue(
         min_hold_s=args.min_hold_ms / 1000.0,
@@ -1085,7 +1100,13 @@ def main(argv=None):
     draft_seen_at = -1e9   # last audio time the live line had text
     interrupted = False
     last_debug = -1.0
-    save_fh = open(args.save, "a", encoding="utf-8") if args.save else None
+    save_fh = None
+    if args.save:
+        # Create runs/ (or any other parent) on demand: a missing directory used
+        # to kill the run before the first caption with a FileNotFoundError.
+        save_dir = os.path.dirname(os.path.abspath(args.save))
+        os.makedirs(save_dir, exist_ok=True)
+        save_fh = open(args.save, "a", encoding="utf-8")
     frame = None
 
     while True:
@@ -1212,7 +1233,7 @@ def main(argv=None):
                     cv2.imshow("video", frame)
                 key_code = cv2.waitKey(1)
             except cv2.error:
-                print("warning: this OpenCV build has no GUI backend; "
+                say("warning: this OpenCV build has no GUI backend; "
                       "continuing headless (install opencv-python, not -headless)")
                 display = False
                 continue
@@ -1268,12 +1289,12 @@ def main(argv=None):
     if failure:
         raise failure[0]
     run_secs = time.monotonic() - t0
-    print(f"\nstopped after {run_secs:.1f}s, "
+    say(f"\nstopped after {run_secs:.1f}s, "
           f"{len(pipe.events)} events "
           f"({sum(1 for e in pipe.events if e.gap_flag)} gaps)"
           + (", interrupted" if interrupted else ""))
     if args.asr == "sherpa":
-        print(f"endpoints={getattr(pipe.asr, 'endpoint_count', 0)} "
+        say(f"endpoints={getattr(pipe.asr, 'endpoint_count', 0)} "
               f"forced={getattr(pipe.asr, 'force_count', 0)} "
               f"streams={getattr(pipe.asr, 'stream_count', 0)} "
               f"semantic_cuts={getattr(pipe, 'semantic_cut_count', 0)} "
@@ -1287,5 +1308,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         # Ctrl-C is how you stop a live run; do not dump a traceback over the
         # transcript. atexit still restores the terminal (cursor and screen).
-        print("\ninterrupted")
+        say("\ninterrupted")
         raise SystemExit(130)
