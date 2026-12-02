@@ -8,6 +8,11 @@ keeps every recognized sentence for the whole session and scrolls like a normal
 text box. Silent playback -- the audio drives the recogniser, it is not played
 out.
 
+Every finalized caption is also printed to stdout as a plain timestamped block
+(time range, English, the Chinese line underneath, wrapped to the terminal
+width). That is the whole interface on the Jetson, where no window can exist
+(`--headless`).
+
 The model has to be built *before* the audio source, because the source starts
 the wall clock when it is constructed.
 
@@ -29,6 +34,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -52,9 +58,11 @@ from a_line.video import find_cjk_font
 from b_line.asr import ScriptedASR, SherpaASR, default_model_dir
 from b_line.config import BLineConfig
 from b_line.display import CJK_CPS, LATIN_CPS, CaptionQueue
-from b_line.mt import IdentityMT, OpusMT
+from b_line.mt import CT2MT, IdentityMT, OpusMT
 from b_line.pipeline import SubtitlePipeline
-from b_line.sources import MicFrameSource, PcmStreamSource, WavFrameSource
+from b_line.sources import (MicFrameSource, PcmStreamSource, WavFrameSource,
+                            describe_input_devices)
+from b_line.term import LinePrinter
 
 MIN_HOLD_S = 1.8
 MAX_HOLD_S = 6.5
@@ -119,6 +127,29 @@ class TimedASR:
         if name == "inner":
             raise AttributeError(name)
         return getattr(self.inner, name)
+
+
+def has_display() -> bool:
+    """True when OpenCV's bundled Qt can actually open a window here.
+
+    The opencv-python wheels ship only the *xcb* platform plugin, so a
+    Wayland-only session is not enough -- XWayland's DISPLAY must exist too.
+    On Linux without a usable DISPLAY the plugin calls qFatal() and the
+    process is aborted (SIGABRT) the moment namedWindow() runs. That is not a
+    cv2.error, so the try/except around the window setup can never catch it:
+    the check has to happen before touching the GUI.
+    """
+    if not sys.platform.startswith("linux"):
+        return True
+    disp = os.environ.get("DISPLAY", "")
+    if not disp:
+        return False
+    if disp.startswith(":"):
+        # ":0" / ":0.0" -> a local X server must have its socket. A stale
+        # DISPLAY (e.g. exported by hand over SSH) is the usual way this fails.
+        num = disp[1:].split(".")[0]
+        return Path(f"/tmp/.X11-unix/X{num}").exists()
+    return True
 
 
 def prettify_english(text: str) -> str:
@@ -202,6 +233,10 @@ def build_parser():
                     help="force capture rate for --mic (0 = auto)")
     ap.add_argument("--mic-channels", type=int, default=0,
                     help="force capture channels for --mic (0 = auto)")
+    ap.add_argument("--mic-list", action="store_true",
+                    help="list PortAudio input devices (index, channels, rate, "
+                         "host API, name) and exit; the index is what --mic-device "
+                         "takes. Needs sounddevice + libportaudio2")
     ap.add_argument("--pcm-stdin", action="store_true",
                     help="caption 16 kHz mono signed-16 PCM read from stdin")
     ap.add_argument("--wav", help="16 kHz PCM WAV; extracted from --video with ffmpeg "
@@ -231,16 +266,23 @@ def build_parser():
     ap.add_argument("--rule3-sec", type=float, default=20.0,
                     help="endpoint rule3: hard cap on one utterance (default 20 s)")
 
-    ap.add_argument("--mt", choices=["auto", "none", "identity", "opus"],
+    ap.add_argument("--mt", choices=["auto", "none", "identity", "ct2", "opus"],
                     default="auto",
-                    help="auto (default) = opus when models/opus-mt-en-zh exists, "
+                    help="auto (default) = ct2 when models/opus-mt-en-zh-ct2 "
+                         "exists, else opus when models/opus-mt-en-zh exists, "
                          "else English-only; none = English-only; identity = no "
                          "translation text")
     ap.add_argument("--mt-model", default=None,
-                    help="local model directory or hub id (default: "
-                         "models/opus-mt-en-zh when present, else "
-                         "Helsinki-NLP/opus-mt-en-zh)")
-    ap.add_argument("--mt-device", default=None)
+                    help="model directory (default: models/opus-mt-en-zh-ct2 "
+                         "for ct2, models/opus-mt-en-zh for opus)")
+    ap.add_argument("--mt-device", default=None, help="cpu (default) or cuda")
+    ap.add_argument("--mt-compute-type", default="int8",
+                    help="ct2 weights (default: int8); float32 costs speed but "
+                         "recovers a little accuracy")
+    ap.add_argument("--mt-threads", type=int, default=0,
+                    help="ct2 intra-op threads (0 = auto; 4-6 on the Orin Nano)")
+    ap.add_argument("--mt-beams", type=int, default=4,
+                    help="beam size for both backends (default 4)")
     ap.add_argument("--mt-context", action="store_true")
     ap.add_argument("--punct-model", default="",
                     help="punctuation model: a directory or a .onnx file. A dir "
@@ -324,6 +366,9 @@ def build_parser():
     ap.add_argument("--read-en-cps", type=float, default=LATIN_CPS,
                     help="Latin reading speed, characters per second")
     ap.add_argument("--headless", action="store_true", help="do not open windows")
+    ap.add_argument("--save", default=None, metavar="PATH",
+                    help="also append every finalized caption to this file "
+                         "(same text as printed, including the last sentence)")
     ap.add_argument("--max-seconds", type=float, default=0.0,
                     help="stop after this many seconds of wall time (0 = whole video)")
     return ap
@@ -757,18 +802,30 @@ def _local_mt_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "models" / "opus-mt-en-zh"
 
 
+def _local_ct2_dir() -> Path:
+    """models/opus-mt-en-zh-ct2: the converted model the Jetson runs."""
+    return Path(__file__).resolve().parent.parent / "models" / "opus-mt-en-zh-ct2"
+
+
 def build_mt(args):
     choice = args.mt
     model = args.mt_model
 
     if choice == "auto":
+        ct2_dir = _local_ct2_dir()
         local = _local_mt_dir()
-        if model or local.is_dir():
-            choice = "opus"
-            model = model or str(local)
+        if model:
+            # An explicit directory tells us which format it is: CTranslate2
+            # writes model.bin, Hugging Face writes config.json.
+            choice = "ct2" if (Path(model) / "model.bin").is_file() else "opus"
+        elif ct2_dir.is_dir():
+            choice, model = "ct2", str(ct2_dir)
+        elif local.is_dir():
+            choice, model = "opus", str(local)
         else:
-            print("translation: off -- no local model at models/opus-mt-en-zh; "
-                  "the Chinese line needs --mt opus --mt-model <dir>")
+            print("translation: off -- no local MT model at "
+                  "models/opus-mt-en-zh-ct2 or models/opus-mt-en-zh; "
+                  "the Chinese line needs --mt ct2 --mt-model <dir>")
             return NullMT()
 
     if choice == "none":
@@ -778,12 +835,32 @@ def build_mt(args):
         print("translation: identity -- no Chinese text will be produced")
         return IdentityMT()
 
+    if choice == "ct2":
+        model = model or str(_local_ct2_dir())
+        try:
+            mt = CT2MT(
+                model_dir=model,
+                device=args.mt_device or "cpu",
+                compute_type=args.mt_compute_type,
+                beam_size=args.mt_beams,
+                intra_threads=args.mt_threads,
+                use_context=args.mt_context,
+            )
+        except Exception as exc:
+            print(f"translation: off -- CT2MT could not load ({exc}). "
+                  "The transcript will be English-only.")
+            return NullMT()
+        print(f"translation: ct2 {model} on {mt.device} "
+              f"({mt.compute_type}, beam={mt.beam_size}); torch not used")
+        return mt
+
     model = model or "Helsinki-NLP/opus-mt-en-zh"
     try:
         mt = OpusMT(
             model_name=model,
             device=args.mt_device,
             use_context=args.mt_context,
+            num_beams=args.mt_beams,
         )
     except Exception as exc:
         print(f"translation: off -- OpusMT could not load ({exc}). "
@@ -795,12 +872,18 @@ def build_mt(args):
           "line gets its Chinese translation underneath")
     if device == "cpu":
         print("  note: translating on CPU blocks the pipeline for the length of "
-              "each sentence; use --mt-device cuda when torch has CUDA")
+              "each sentence; use --mt ct2 (int8, no torch) or --mt-device cuda")
     return mt
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.mic_list:
+        try:
+            describe_input_devices()
+        except Exception as exc:  # noqa: BLE001
+            raise SystemExit(f"cannot list audio devices: {exc}")
+        return 0
     if args.semantic_cuts and not args.punct_model:
         raise SystemExit("--semantic-cuts needs --punct-model <dir or model.onnx>")
     live_input = bool(args.mic or args.pcm_stdin)
@@ -947,11 +1030,24 @@ def main(argv=None):
     font_path = find_cjk_font(args.font)
     # A transcript needs room: about 60% of the video height, within reason.
     panel_h = max(240, min(460, int(height * 0.6)))
-    panel = TranscriptPanel(width, panel_h, font_path)
-    if not args.headless:
+    # Every finalized caption is printed as a timestamped block on stdout. On
+    # the Jetson there is no display at all, so that is the whole UI; on a
+    # desktop the cv2 transcript window is drawn as well.
+    printer = LinePrinter()
+    display = not args.headless
+    if display and not has_display():
+        print("warning: no usable X display (DISPLAY is unset, or its X "
+              "server socket is missing) -- Qt cannot open a window, so only "
+              "the timestamped captions are printed to stdout.\n"
+              "         (run on the local desktop or over VNC/X11 to see the "
+              "window, or pass --headless to silence this)", flush=True)
+        display = False
+    panel = None
+    if display:
+        panel = TranscriptPanel(width, panel_h, font_path)
         try:
-            # WINDOW_AUTOSIZE (the imshow default) locks the window to the image
-            # size; WINDOW_NORMAL lets the user drag it freely.
+            # WINDOW_AUTOSIZE (the imshow default) locks the window to the
+            # image size; WINDOW_NORMAL lets the user drag it freely.
             if has_video:
                 cv2.namedWindow("video", cv2.WINDOW_NORMAL)
                 cv2.resizeWindow("video", width, height)
@@ -960,12 +1056,18 @@ def main(argv=None):
             # Wheel events arrive per window, so the panel owns the callback.
             cv2.setMouseCallback("transcript", panel.on_mouse)
         except cv2.error:
-            print("warning: this OpenCV build has no GUI backend; running headless")
-            args.headless = True
-    if not args.headless and font_path is None:
-        print("warning: no CJK font found; the transcript window will show English only")
+            print("warning: this OpenCV build has no GUI backend; "
+                  "printing captions only")
+            display = False
+            panel = None
+        if display and font_path is None:
+            print("warning: no CJK font found; the transcript window will show "
+                  "English only")
     if has_video:
         print(f"video {width}x{height} @ {fps:.2f} fps, audio clock starts now")
+    elif not display:
+        print(f"live captions: {cfg.sample_rate} Hz input, one timestamped "
+              f"block per sentence on stdout (Ctrl-C to stop)")
     else:
         print(f"live caption window {width}x{panel_h}; press q/Esc to stop")
 
@@ -979,11 +1081,11 @@ def main(argv=None):
     frame_idx = 0
     next_frame = t0
     printed = 0
-    image = panel.render(0.0)
+    image = panel.render(0.0) if panel is not None else None
     draft_seen_at = -1e9   # last audio time the live line had text
     interrupted = False
-    display = not args.headless
     last_debug = -1.0
+    save_fh = open(args.save, "a", encoding="utf-8") if args.save else None
     frame = None
 
     while True:
@@ -1039,18 +1141,23 @@ def main(argv=None):
             printed += 1
             if not event.gap_flag and event.text_en:
                 en_text = prettify_english(event.text_en)
-                print(f"[{event.t_start:6.2f}-{event.t_end:6.2f}s] {en_text}")
-                if event.text_zh:
-                    print(f"          {event.text_zh}")
-                # The transcript keeps every sentence for the whole session;
+                # stdout and --save get the same block: time range, English,
+                # the Chinese line underneath, wrapped to the terminal width.
+                chunk = printer.format_event(event.t_start, event.t_end,
+                                             en_text, event.text_zh or "")
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+                if save_fh is not None:
+                    save_fh.write(chunk)
+                    save_fh.flush()
+                # The transcript window keeps every sentence for the session;
                 # the queue below still drives the latency figures in --debug.
                 # If the live line has been showing this sentence, the viewer
-                # already read it word by word: show it at once. If the ASR
-                # backend returns no partials there was nothing to read, so it
-                # is typed out character by character instead of pasted.
-                panel.add_event(event.t_start, en_text, event.text_zh,
-                                now=now_audio,
-                                complete=(now_audio - draft_seen_at) < 3.0)
+                # already read it word by word, so it can appear at once.
+                whole = (now_audio - draft_seen_at) < 3.0
+                if panel is not None:
+                    panel.add_event(event.t_start, en_text, event.text_zh,
+                                    now=now_audio, complete=whole)
                 captions.push(event, now_audio)
         current, previous = captions.poll(now_audio)
 
@@ -1141,6 +1248,23 @@ def main(argv=None):
             pass
 
     worker.join(timeout=5.0)
+    # The last sentence often arrives while the stream is closing (that is when
+    # the endpoint fires). It was not printed by the loop above, so print it now
+    # instead of dropping it.
+    for event in pipe.events[printed:]:
+        printed += 1
+        if event.gap_flag or not event.text_en:
+            continue
+        chunk = printer.format_event(event.t_start, event.t_end,
+                                     prettify_english(event.text_en),
+                                     event.text_zh or "")
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+        if save_fh is not None:
+            save_fh.write(chunk)
+            save_fh.flush()
+    if save_fh is not None:
+        save_fh.close()
     if failure:
         raise failure[0]
     run_secs = time.monotonic() - t0
@@ -1158,4 +1282,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        # Ctrl-C is how you stop a live run; do not dump a traceback over the
+        # transcript. atexit still restores the terminal (cursor and screen).
+        print("\ninterrupted")
+        raise SystemExit(130)

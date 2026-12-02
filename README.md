@@ -19,7 +19,8 @@ real-time branch must not access audio that has not yet arrived.
       sentence.py    sentence splitting (punctuation, discourse markers, cap)
       punct.py       optional punctuation restoration (sherpa-onnx online
                      CNN-BiLSTM, or offline zh+en CT-Transformer)
-      mt.py          MT protocol, IdentityMT (mock), OpusMT (real), PretrainedMT (stub)
+      mt.py          MT protocol, IdentityMT (mock), OpusMT (torch), CT2MT
+                     (CTranslate2 int8, the Jetson path), PretrainedMT (stub)
       metrics.py     WER, chrF, timing error, RTF, latency percentiles
       manifest.py    60/20/20 data split by speaker/source
       pipeline.py    orchestration: source -> VAD -> ASR -> segmenter -> MT -> events
@@ -100,8 +101,23 @@ A-line, which owns capture and format normalisation.
     #     play a video in any external player and let the mic/loopback hear it.
     python scripts/live_demo.py --mic --mt opus --mt-model models/opus-mt-en-zh
 
+    # 7c. deployment backend: Opus MT converted to CTranslate2 int8. No torch
+    #     at inference time; this is what runs on the Jetson. Convert once:
+    python scripts/convert_mt_ct2.py --model models/opus-mt-en-zh \
+        --out models/opus-mt-en-zh-ct2
+    python scripts/live_demo.py --mic --mt ct2 --mt-model models/opus-mt-en-zh-ct2
+    python scripts/check_mt.py --backend ct2 --threads 6   # load + ms/sentence
+
+    # 7d. Linux / Jetson launcher: run_mic.sh wraps the venv, the display
+    #     check and PulseAudio loopback. MT=auto uses ct2 when converted.
+    ./run_mic.sh                        # microphone
+    ./run_mic.sh monitor                # capture what the machine plays
+    ./run_mic.sh devices                # PortAudio inputs + pactl sources
+    MT=ct2 ./run_mic.sh monitor         # deployment backend, system audio
+
     # 8. live PCM over stdin (16 kHz mono signed-16 little-endian), e.g. a pipe
-    #    or socket feed. Same streaming contract as --mic.
+    #    or socket feed. Same streaming contract as --mic. run_mic.sh monitor
+    #    is exactly this: parec --format=s16le --rate=16000 | live_demo.
     some-feed | python run_pipeline.py --pcm-stdin --asr sherpa --max-seconds 60
 
 ## Converting audio to 16 kHz
@@ -225,7 +241,7 @@ The transcript JSON used by the mock recognizer looks like:
 
 Real: sources, VAD, segmentation, orchestration, metrics, manifest, CLI, link
 simulation, spectral/Wiener enhancement, subtitle video rendering, SherpaASR,
-OpusMT.
+OpusMT, CT2MT.
 
 Stubbed (fail loudly until configured), or not implemented yet:
   * Qwen3ASR — needs the qwen-asr package + a vLLM backend. Note that Qwen3-ASR
@@ -253,6 +269,15 @@ pick that directory automatically (falling back to
 evaluating. The MarianMT weights are fetched by `transformers` or supplied as a
 local directory for offline use.
 
+There are two interchangeable backends for the same Marian checkpoint.
+`--mt opus` runs it through torch (the desktop baseline). `--mt ct2` runs a
+CTranslate2 conversion: `scripts/convert_mt_ct2.py` writes a portable directory
+(int8 by default, roughly a quarter of the size) and inference then needs only
+`ctranslate2` plus the Marian tokenizer -- no torch and no CUDA build. That is
+the Jetson deployment path. `--mt auto` prefers `models/opus-mt-en-zh-ct2` when
+it exists, then `models/opus-mt-en-zh`. Latency and quality differences between
+the two are measured with `scripts/check_mt.py --backend ct2|opus`.
+
 A punctuation model is optional. `--punct-model` accepts an extracted directory
 or a single `.onnx` file: a directory containing `bpe.vocab` is the online
 English CNN-BiLSTM (`sherpa-onnx-online-punct-en-2024-08-06`, ~30 MB, also
@@ -260,6 +285,88 @@ restores casing), anything else is the offline zh+en CT-Transformer (~279 MB).
 Both come from the `punctuation-models` release; `scripts/check_punct.py`
 loads one and prints its per-call latency. Punctuation adds marks to a caption;
 it does not change where the caption starts or ends.
+
+## Deploying to the Jetson
+
+The Jetson is treated as fully offline: code, weights *and* aarch64 wheels all
+travel in one tarball, and nothing is downloaded there. Wheel-building happens
+on Windows with `pack_wheels.ps1`, which asks pip for exactly the Jetson's
+platform (`--platform manylinux*_aarch64 --python-version 310 --abi cp310
+--abi abi3 --only-binary=:all:`) and writes `vendor\wheels`.
+
+    .\pack_wheels.ps1               # -> vendor\wheels  (~300 MB, aarch64)
+    .\deploy_to_jetson.ps1          # pack, upload, verify, unpack
+
+The tarball (`dist\subtitles_deploy.tar.gz`, ~450-550 MB) carries the code, the
+CT2 MT model (80 MB), the Kroko ASR model (68 MB), the punctuation model
+(36 MB) and the wheels. Upload is chunked at <=32 MB because a single scp of
+this size dies with "Connection reset" on the USB NCM link; every part is
+retried, size-checked, and the reassembled file is verified with `gzip -t` plus
+a SHA-256 comparison before extracting into `/home/nvidia/LeiBei`.
+
+    .\deploy_to_jetson.ps1 -SkipPack                         # reuse the dist tarball
+    .\deploy_to_jetson.ps1 -PartMB 16                        # flakier link
+    .\deploy_to_jetson.ps1 -HostSpec 'nvidia@192.168.55.1'   # IPv4 or WiFi
+    .\pack_wheels.ps1 -PyTag 38                              # JetPack 5 (Python 3.8)
+
+The target defaults to `nvidia@[fe80::1%<ifIndex>]` of the adapter whose
+description matches NCM/RNDIS/USB Ethernet; passwordless login is installed on
+first run (one password prompt). Then, on the Jetson:
+
+    cd /home/nvidia/LeiBei
+    ./scripts/jetson_setup.sh deps-offline   # venv + wheels, pip --no-index
+    ./scripts/jetson_setup.sh check
+    ./run_mic.sh
+
+The Jetson never opens a window. Every finished caption is printed to stdout
+as one plain block: the time range it covers, the English sentence, and the
+Chinese translation underneath, wrapped to the terminal width. Nothing is
+animated and nothing is redrawn in place, so the text stays in the scrollback,
+in tmux and in `tee` logs exactly as it was printed.
+
+    PCM_SOURCE=alsa_input.usb-<card>.monitor ./run_mic.sh monitor \
+        --punct-model models/sherpa-onnx-online-punct-en-2024-08-06
+
+    ./run_mic.sh mic                 # microphone: PulseAudio's default source
+    ./run_mic.sh monitor --headless  # same lines; never touches the GUI
+    ./run_mic.sh monitor --save runs/jetson_live.txt   # + a copy on disk
+
+`mic` exists because the Jetson has no PortAudio: it resolves the capture
+source from `PCM_SOURCE`, then `pactl get-default-source`, then the first
+`alsa_input.*`, and feeds it through `parec` exactly like `monitor` does.
+Bare `./run_mic.sh` takes that path automatically when PortAudio is missing.
+
+Example output (wrapped at 60 columns):
+
+    00:12.34-00:15.80  Call that a win because the Nasdaq was
+                       down more than four percent, and the
+                       Federal Reserve held rates steady
+                       through the summer.
+                       这叫胜利，因为纳斯达克下跌了超过百分之
+                       四，而且美联储维持利率不变。
+
+`b_line/term.py` (pure standard library) does the formatting: timestamps in
+`mm:ss.cc`, wrapping by terminal columns (a CJK character counts as two), and
+continuation lines indented under the sentence so a long segment never runs
+off the right edge. The draft (the sentence still being spoken) is not shown
+in the terminal -- only finalized captions appear, which keeps the output
+clean for logs.
+
+The cv2 window is still available for a desktop session
+(`scripts/live_demo.py --video ...`). Without `--headless` on a machine with
+no display, OpenCV's Qt build does not raise a Python error -- it calls
+`qFatal()` and the process is aborted (`Aborted (core dumped)`), which also
+kills the `parec` feeder with a broken pipe. `live_demo.py` detects that case
+(empty `DISPLAY`, or a `:N` with no `/tmp/.X11-unix/XN`) and falls back to
+headless with a warning. To see the window, start the demo from the Jetson's
+own desktop session, over VNC (`vino`, after a local login), or with
+`ssh -X`.
+
+`deps-offline` needs no network and no apt: `opencv-python` ships manylinux
+aarch64 wheels, and the venv is created *without* `--system-site-packages` so
+the stale system numpy/torch/transformers copies under `/usr/local` and
+`~/.local` stay invisible. Only `--mt opus` is unavailable there (no torch);
+`--mt auto` picks CT2.
 
 ## Next steps
 
