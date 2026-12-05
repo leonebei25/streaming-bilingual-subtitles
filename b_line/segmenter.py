@@ -147,13 +147,13 @@ class StablePrefixSegmenter:
         """
         if not getattr(self.cfg, "split_on_pauses", False):
             self._commit(self._sentence_text(text, words),
-                         self._boundary_time(words, end_sec, now_sec))
+                         self._boundary_time(words, end_sec, now_sec), words)
             return
 
         groups = self._group_by_gaps(words)
         if len(groups) <= 1:
             self._commit(self._sentence_text(text, words),
-                         self._boundary_time(words, end_sec, now_sec))
+                         self._boundary_time(words, end_sec, now_sec), words)
             return
 
         pieces = [(self._sentence_text(" ".join(w for w, _ in grp).strip(), grp), grp)
@@ -161,13 +161,13 @@ class StablePrefixSegmenter:
         pieces = [(p, grp) for p, grp in pieces if p]
         if len(pieces) <= 1:
             self._commit(self._sentence_text(text, words),
-                         self._boundary_time(words, end_sec, now_sec))
+                         self._boundary_time(words, end_sec, now_sec), words)
             return
 
         # With real word times, every piece ends where its own last word ended.
         if all(grp and grp[-1][1] is not None for _, grp in pieces):
             for piece, grp in pieces:
-                self._commit(piece, grp[-1][1])
+                self._commit(piece, grp[-1][1], grp)
             return
 
         # No timings: spread the slice over [start, end] by character count.
@@ -177,9 +177,9 @@ class StablePrefixSegmenter:
         span = max(span_end - start, 0.2 * len(pieces))
         total = sum(len(p) for p, _ in pieces) or 1
         acc = 0
-        for piece, _grp in pieces:
+        for piece, grp in pieces:
             acc += len(piece)
-            self._commit(piece, start + span * acc / total)
+            self._commit(piece, start + span * acc / total, grp)
 
     @staticmethod
     def _boundary_time(words, end_hint: Optional[float], now_sec: float) -> float:
@@ -260,7 +260,7 @@ class StablePrefixSegmenter:
             return t
         return t + "."
 
-    def _commit(self, text: str, end_sec: float) -> None:
+    def _commit(self, text: str, end_sec: float, words=None) -> None:
         # With no fresh VAD onset (two sentences inside one speech run), a
         # segment starts where the previous one ended: contiguous spans beat a
         # zero-length segment stamped at its own commit time.
@@ -272,7 +272,22 @@ class StablePrefixSegmenter:
         # A VAD onset can be older than the previous caption's end (the speaker
         # began before the endpoint fired). Captions must never overlap.
         s = max(s, self._last_end)
-        e = max(float(end_sec), s + 0.05)   # never a zero-length caption
+        # Music or a noisy room can hold the VAD on for seconds before the first
+        # real word (the music bed under a bulletin's headline montage). Left
+        # alone, that stamps a 10 s sentence as a 25 s caption. When the word
+        # timings say the speech started much later, start at the first word.
+        if words and words[0][1] is not None:
+            first_end = float(words[0][1])
+            est = first_end - max(0.2, 0.06 * len(words[0][0]))
+            if s < est - 1.0:
+                s = max(self._last_end, est)
+        e = float(end_sec)
+        # A VAD onset can also arrive after the word it was meant to open,
+        # which used to produce 0.05 s slivers ("Brief."). Keep a readable
+        # minimum instead of inventing nothing.
+        if text and e - s < 0.2:
+            s = max(self._last_end, e - 0.4)
+        e = max(e, s + 0.05)   # never a zero-length caption
         self.pending.append(Segment(self.seg_id, s, e, text, self.last_conf))
         self.seg_id += 1
         self._last_end = e

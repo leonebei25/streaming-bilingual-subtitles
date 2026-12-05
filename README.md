@@ -196,11 +196,11 @@ The transcript JSON used by the mock recognizer looks like:
    `--rule1-ms`, `--rule2-ms`, `--rule3-sec`, or turn it off with
    `--no-endpoint`. The VAD only stamps `t_start` with the frame-accurate
    speech onset.
-   If a sentence stays a draft past `max_seg_seconds` (15 s in the live demo) --
+   If a sentence stays a draft past `max_seg_seconds` (12 s in the live demo) --
    the recognizer never endpointed, e.g. music or continuous speech -- the
    pipeline asks the ASR to close it (`force_finalize`), so captions cannot stop
    appearing. Before giving up, a forced commit first backs off to the latest
-   pause of at least `force_pause_ms` (400 ms) using the word timings, and only
+   pause of at least `force_pause_ms` (600 ms) using the word timings, and only
    cuts at the draft's end when there is no such pause. A character cap is
    available (`--max-seg-chars`) but is off by default; the draft's age and
    sherpa's 20 s rule3 are the only length limits.
@@ -217,14 +217,24 @@ The transcript JSON used by the mock recognizer looks like:
    least `sentence_gap_ms` (800 ms) once the piece is at least
    `sentence_min_chars` (60) long, when smaller captions matter more than the
    draft/final correspondence.
-9. **Semantic cuts (optional)**: with `--punct-model` plus `--semantic-cuts`,
-   the live draft is punctuated on a ~320 ms cadence. A sentence-final mark
-   that leaves at least `--semantic-lookahead` (8) words after it and appears at
-   the same offset on `--semantic-confirm` (2) consecutive runs becomes a cut:
-   everything before it is committed, the rest keeps growing as the draft. The
-   recognizer is never reset, so only the committed/draft boundary moves; the
-   endpoint still caps the utterance and `max_seg_seconds` is the stall guard.
-   Leave it off for the A/B baseline.
+9. **Semantic + acoustic boundaries (on by default)**: inside the live draft,
+   a sentence-final mark is the semantic half of the decision. Kroko returns
+   capitalisation and punctuation itself, so by default no extra model is
+   needed (`--semantic-source auto` uses the ASR text, falling back to
+   `--punct-model` only when asked or when the marks must be restored); with
+   `--semantic-source model` the draft is punctuated on a ~320 ms cadence.
+   A candidate must leave at least `--semantic-lookahead` (8) words after it,
+   the draft must be at least `--semantic-min-chars` (24), abbreviations and
+   initials (`Dr.`, `U.S.`, `Inc.`) are not sentence ends, and ASR-supplied
+   marks only count when the next word starts with a capital.
+   The acoustic half corroborates: a pause of at least
+   `--semantic-agree-pause-ms` (120 ms) after the sentence-final word commits
+   the prefix on the first sighting, because both layers agree; without such a
+   pause the same character offset must appear on `--semantic-confirm` (2)
+   consecutive runs. The recognizer is never reset, so only the
+   committed/draft boundary moves; the endpoint still caps the utterance and
+   `max_seg_seconds` remains the stall guard. `--no-semantic-cuts` restores the
+   pure acoustic baseline for the A/B comparison.
 10. **The transcript keeps everything and types itself out**: every finalized
    sentence is appended with its timestamp, its English text, and the Chinese
    translation underneath when MT is on. Text is revealed one character at a

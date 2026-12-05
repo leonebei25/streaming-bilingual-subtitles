@@ -101,6 +101,86 @@ class TestSemanticCutter(unittest.TestCase):
         self.assertEqual(punct.calls, 2)
 
 
+class TestASRTextCuts(unittest.TestCase):
+    """The default source: marks come straight from the recognizer text."""
+
+    TEXT = ("we sample the signal at forty eight kilohertz. The fourier "
+            "transform shows which frequencies are present and how much "
+            "energy each one carries")
+
+    def test_two_confirmations_cut_after_the_period(self):
+        cutter = SemanticCutter(None, _cfg(semantic_source="asr",
+                                           semantic_lookahead_words=4))
+        self.assertEqual(cutter.feed(self.TEXT, 1.0), 0)
+        cut = cutter.feed(self.TEXT, 1.4)
+        self.assertGreater(cut, 0)
+        self.assertTrue(self.TEXT[:cut].endswith("kilohertz."))
+        self.assertFalse(cutter.last_cut_acoustic)
+
+    def test_lowercase_next_word_is_not_a_sentence_end(self):
+        text = self.TEXT.replace("The fourier", "the fourier")
+        cutter = SemanticCutter(None, _cfg(semantic_source="asr",
+                                           semantic_lookahead_words=4))
+        self.assertEqual(cutter.feed(text, 1.0), 0)
+        self.assertEqual(cutter.feed(text, 1.4), 0)
+
+    def test_abbreviations_are_not_sentence_ends(self):
+        text = ("The committee met Dr. Smith early this morning and then "
+                "everyone at the hotel")
+        guarded = SemanticCutter(None, _cfg(
+            semantic_source="asr", semantic_confirm=1,
+            semantic_lookahead_words=3, semantic_abbrev_guard=True))
+        self.assertEqual(guarded.feed(text, 1.0), 0)
+
+        unguarded = SemanticCutter(None, _cfg(
+            semantic_source="asr", semantic_confirm=1,
+            semantic_lookahead_words=3, semantic_abbrev_guard=False))
+        self.assertGreater(unguarded.feed(text, 1.0), 0)
+
+    def test_a_pause_after_the_period_cuts_on_the_first_sighting(self):
+        text = "we sample the signal. The fourier transform shows which frequencies"
+        words = []
+        t = 0.0
+        for w in text.split():
+            if words:
+                t += 0.5 if words[-1][0] == "signal." else 0.05
+            words.append((w, t))
+        cutter = SemanticCutter(None, _cfg(
+            semantic_source="asr", semantic_confirm=2,
+            semantic_lookahead_words=3, semantic_agree_pause_ms=120.0))
+        cut = cutter.feed(text, 1.0, words=words)
+        self.assertGreater(cut, 0)
+        self.assertTrue(text[:cut].endswith("signal."))
+        self.assertTrue(cutter.last_cut_acoustic)
+
+    def test_without_a_pause_the_confirm_wait_still_applies(self):
+        text = "we sample the signal. The fourier transform shows which frequencies"
+        words = []
+        t = 0.0
+        for i, w in enumerate(text.split()):
+            if i:
+                t += 0.2
+            words.append((w, t))
+        cutter = SemanticCutter(None, _cfg(
+            semantic_source="asr", semantic_confirm=2,
+            semantic_lookahead_words=3, semantic_agree_pause_ms=600.0))
+        self.assertEqual(cutter.feed(text, 1.0, words=words), 0)
+        self.assertGreater(cutter.feed(text, 1.4, words=words), 0)
+
+
+    def test_auto_prefers_asr_marks_when_the_text_has_them(self):
+        class _NoopPunct:
+            def apply(self, text):
+                return text
+
+        text = "we sample the signal. The fourier transform shows which frequencies"
+        cutter = SemanticCutter(_NoopPunct(), _cfg(
+            semantic_confirm=1, semantic_lookahead_words=3))
+        cut = cutter.feed(text, 1.0)
+        self.assertGreater(cut, 0)
+        self.assertTrue(text[:cut].endswith("signal."))
+
+
 class TestSegmenterCutSupport(unittest.TestCase):
     def test_end_hint_places_the_boundary(self):
         seg = StablePrefixSegmenter(BLineConfig())
@@ -229,8 +309,11 @@ class TestPipelineSemanticCut(unittest.TestCase):
         self.assertEqual(asr.forced, 0, "a pause cut is not a hard finalize")
         self.assertEqual(pipe.pause_cut_count, 1)
         self.assertEqual(len(pipe.events), 1)
-        self.assertAlmostEqual(pipe.events[0].t_end, 2.4)
-        self.assertEqual(pipe.segmenter.partial, "six")
+        # The 0.6 s breath after "three" wins over the 0.4 s gaps later on, and
+        # the shallow gap before "six" is refused because it would leave a
+        # three-character caption ("six") of its own.
+        self.assertAlmostEqual(pipe.events[0].t_end, 1.4)
+        self.assertEqual(pipe.segmenter.partial, "four five six")
 
     def test_no_pause_falls_back_to_the_hard_cut(self):
         cfg = BLineConfig(max_seg_seconds=10.0, force_pause_ms=400)
@@ -247,10 +330,30 @@ class TestPipelineSemanticCut(unittest.TestCase):
         self.assertEqual(pipe.pause_cut_count, 0)
         self.assertEqual(len(pipe.events), 1)
 
-    def test_semantic_cuts_without_a_model_are_disabled(self):
+    def test_semantic_cuts_use_asr_text_without_a_model(self):
         cfg = BLineConfig(semantic_cuts=True)
         pipe = SubtitlePipeline(cfg, _NoEndpointASR(), IdentityMT(), punct=None)
-        self.assertIsNone(pipe.semantic)
+        self.assertIsNotNone(pipe.semantic)
+        self.assertEqual(pipe.semantic.source, "asr")
+
+    def test_period_plus_pause_emits_with_one_feed(self):
+        cfg = _cfg(semantic_source="asr", semantic_lookahead_words=3)
+        text = "we sample the signal. The fourier transform shows which frequencies"
+        words = []
+        t = 0.0
+        for w in text.split():
+            if words:
+                t += 0.5 if words[-1][0] == "signal." else 0.05
+            words.append((w, t))
+        pipe = SubtitlePipeline(cfg, _NoEndpointASR(), IdentityMT(), punct=None)
+        pipe._feed_segmenter(
+            ASRUpdate(text=text, stable_chars=0, confidence=1.0, words=words),
+            5.0)
+        for seg in pipe.segmenter.pop():
+            pipe._emit(seg)
+        self.assertEqual(len(pipe.events), 1)
+        self.assertTrue(pipe.events[0].text_en.rstrip(". ").endswith("signal"))
+        self.assertEqual(pipe.semantic_acoustic_cut_count, 1)
 
 
 if __name__ == "__main__":

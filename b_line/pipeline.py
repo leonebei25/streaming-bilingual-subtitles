@@ -31,13 +31,15 @@ class SubtitlePipeline:
         self.punct = punct
         self.semantic = None
         self.semantic_cut_count = 0
+        self.semantic_acoustic_cut_count = 0
         self.pause_cut_count = 0
         self._last_update: Optional[ASRUpdate] = None
         if getattr(cfg, "semantic_cuts", False):
-            if punct is None:
-                print("[pipeline] semantic cuts need a punctuation model; disabled")
-            else:
-                self.semantic = SemanticCutter(punct, cfg)
+            if (getattr(cfg, "semantic_source", "auto") == "model"
+                    and punct is None):
+                print("[pipeline] semantic_source=model needs a punctuation "
+                      "model; using the ASR text instead")
+            self.semantic = SemanticCutter(punct, cfg)
         self.vad = vad or EnergyVAD(cfg)
         self.segmenter = segmenter or StablePrefixSegmenter(cfg)
         self.events: List[SubtitleEvent] = []
@@ -74,6 +76,7 @@ class SubtitlePipeline:
         self.live_text = ""
         self.words_available = False
         self.semantic_cut_count = 0
+        self.semantic_acoustic_cut_count = 0
         self.pause_cut_count = 0
         self._last_update = None
         self._cautions = {}
@@ -157,8 +160,13 @@ class SubtitlePipeline:
         self.words_available = getattr(update, "words", None) is not None
         self._feed_segmenter(update, end)
         self.live_text = self.segmenter.partial
-        for seg in self.segmenter.pop():
+        segs = self.segmenter.pop()
+        for seg in segs:
             self._emit(seg)
+        if segs and self.semantic is not None:
+            # Whatever ended the draft (endpoint or semantic cut), the offsets
+            # the cutter remembered referred to the old draft.
+            self.semantic.reset()
         self._maybe_force_finalize(end)
 
     def _feed_segmenter(self, update: ASRUpdate, end: float) -> None:
@@ -172,10 +180,14 @@ class SubtitlePipeline:
         stable = max(update.stable_chars, self.segmenter.emitted)
         if self.semantic is not None and len(update.text) > stable:
             draft = update.text[stable:]
-            cut = self.semantic.feed(draft, end)
+            words = _slice_words(getattr(update, "words", None), update.text,
+                                 stable, len(update.text))
+            cut = self.semantic.feed(draft, end, words=words)
             if cut > 0:
                 cut = min(cut, len(draft))
                 self.semantic_cut_count += 1
+                if getattr(self.semantic, "last_cut_acoustic", False):
+                    self.semantic_acoustic_cut_count += 1
                 start = self.segmenter.cur_start
                 if start is None:
                     start = self.segmenter._last_end
@@ -262,13 +274,20 @@ class SubtitlePipeline:
             self._cautions["no_force"] = True
 
     def _pause_cut(self, now_sec: float) -> bool:
-        """Commit the draft up to the latest real pause before a hard cut.
+        """Commit the draft up to the best real pause before a hard cut.
 
         Called only when a draft is due for a forced commit. Word timestamps
         are absolute audio seconds, so the cut can land exactly on the pause
         and the caption's t_end is the end of its last word. Returns False when
         there is no usable pause (or no word timings), letting the caller fall
         back to ``force_finalize``.
+
+        The pause chosen is the *longest* one in the draft, not the last one:
+        newsreaders put shallow 300-500 ms gaps inside a phrase and a real
+        breath at its end, so taking the latest qualifying pause used to split
+        "watching the | brief." instead of "watching the brief." at the breath.
+        A cut that would leave a one-word tail is refused for the same reason --
+        the hard cut then keeps that word with its sentence.
         """
         seg = self.segmenter
         update = self._last_update
@@ -293,7 +312,8 @@ class SubtitlePipeline:
             offsets.append(lead + acc)
 
         threshold = max(0.05, float(self.cfg.force_pause_ms) / 1000.0)
-        best_i = None
+        min_tail = int(self.cfg.force_min_chars)
+        best_i, best_gap = None, -1.0
         for i in range(len(words) - 1):
             gap = float(words[i + 1][1]) - float(words[i][1])
             # 0.4 s computed as 2.4 - 2.0 is 0.3999999999999999; do not let
@@ -302,7 +322,12 @@ class SubtitlePipeline:
                 continue
             if offsets[i] < self.cfg.force_min_chars:
                 continue
-            best_i = i          # keep the latest qualifying pause
+            # Do not strand a word or two after the cut ("... the" | "brief."):
+            # that tail would become a caption of its own.
+            if len(update.text[stable + offsets[i]:].strip()) < min_tail:
+                continue
+            if gap > best_gap:      # keep the longest qualifying pause
+                best_gap, best_i = gap, i
         if best_i is None:
             return False
 

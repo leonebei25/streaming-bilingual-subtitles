@@ -63,8 +63,9 @@ class BLineConfig:
     # long sentence, tune sherpa's endpoint rules, not a post-hoc character cap.
     max_seg_chars: int = 0           # 0 = no character cap; a draft is bounded by
                                      # max_seg_seconds and sherpa's rule3 instead
-    max_seg_seconds: float = 15.0    # a draft older than this is force-finalized;
-                                     # long enough to keep a whole sentence together
+    max_seg_seconds: float = 12.0    # a draft older than this is force-finalized;
+                                     # 8 s cut latency but produced short fragments
+                                     # on the Jetson, 12 s keeps a sentence together
                                      # (still below sherpa's 20 s rule3)
     sentence_gap_ms: float = 800.0   # word gap that counts as a sentence boundary;
                                      # short pauses stay inside one caption
@@ -74,14 +75,28 @@ class BLineConfig:
     # True to re-enable cutting a committed slice at the pauses inside it.
     split_on_pauses: bool = False
 
-    # Semantic cuts: ask a punctuation model where sentences end inside the
-    # draft and commit a confirmed boundary early. Needs --punct-model.
-    semantic_cuts: bool = False
+    # Semantic cuts: recognize a sentence end inside the draft and commit that
+    # prefix early, so one caption is one sentence instead of one acoustic run.
+    # This is the semantic half of the boundary decision; the acoustic half is
+    # the ASR endpoint and the pause cuts below.
+    semantic_cuts: bool = True
+    # Where the marks come from. "auto" uses the ASR text when it already
+    # carries punctuation (Kroko does), otherwise a --punct-model; "asr" always
+    # trusts the recognizer's own marks; "model" always runs the restorer.
+    semantic_source: str = "auto"
     semantic_lookahead_words: int = 8   # never cut this close to the live edge
     semantic_confirm: int = 2           # same offset on this many runs
     semantic_step_chars: int = 8        # re-run after the draft grows this much
     semantic_step_sec: float = 0.32     # ... or after this long
     semantic_min_chars: int = 24        # do not bother below this size
+    # Acoustic corroboration for a semantic candidate: a real pause after the
+    # sentence-final word makes one sighting enough (both layers agree). A
+    # shorter gap means the marks alone must survive semantic_confirm runs.
+    semantic_agree_pause_ms: float = 120.0
+    semantic_require_uppercase: bool = True   # ASR text: a new sentence starts
+                                              # with a capital; "signal. the"
+                                              # is not a boundary
+    semantic_abbrev_guard: bool = True        # Dr. / U.S. / Inc. are not ends
 
     # Forced commits back off to a real pause instead of cutting wherever the
     # draft happens to end. 600 ms avoids the shallow ~0.4 s breath that used
