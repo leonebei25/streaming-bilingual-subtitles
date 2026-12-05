@@ -17,6 +17,15 @@ must remain after the mark (lookahead), the draft must be long enough,
 abbreviations and initials are not sentence ends, and -- for ASR-supplied text
 -- the next word must start with a capital.
 
+Verification: the recognizer's marks are hypotheses, not facts. A streaming
+decoder commits a period before the next word has arrived ("...from fossil."
+while "fuels" is still in flight). When a restorer is available, every
+ASR-mark candidate is therefore re-checked on the whole window -- marks
+stripped, model applied, lookahead words included -- and dropped unless the
+model still places a sentence end on the same word. The restorer is also fed
+mark-stripped text in ``model`` mode, for the same reason: it only *adds*
+marks, so re-feeding the recognizer's marks would only decorate them.
+
 The ASR stream is never reset; a cut only moves the boundary between
 "committed" and "draft".
 """
@@ -29,6 +38,18 @@ from .config import BLineConfig
 
 _TERMINAL = ".!?"
 _CLOSERS = "\"'”’»)]}）】」』"
+_WORD_MARKS = ".,!?;:…\"'”’»)]}"
+
+
+def _strip_word(word: str) -> str:
+    """Drop the marks attached to one word so a restorer can re-decide them.
+
+    Word-internal marks (``U.S.``, ``thirty-one``) are untouched: only the
+    ends of the token are stripped, so the word count never changes and every
+    character offset stays aligned with the raw draft.
+    """
+    bare = word.strip(_WORD_MARKS)
+    return bare or word
 _ABBREVIATIONS = {
     "mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr", "inc", "corp", "co",
     "ltd", "vs", "etc", "e.g", "i.e", "no", "fig", "eq", "ref", "al", "gen",
@@ -37,6 +58,18 @@ _ABBREVIATIONS = {
 }
 _INITIAL = re.compile(r"^[A-Za-z]$")
 _ACRONYM = re.compile(r"^(?:[A-Za-z]\.)+[A-Za-z]?$")
+# A sentence cannot close on one of these: "...the board has." is a draft that
+# happened to stop mid-phrase, not a sentence end. Pronouns and "it"/"you" are
+# deliberately absent -- "That's it." and "Thank you." are real endings.
+_REFUSED_TAILS = {
+    "a", "an", "the", "and", "or", "but", "if", "when", "while", "because",
+    "of", "to", "with", "in", "on", "at", "for", "from", "as", "than",
+    "that", "which", "who", "whom", "whose",
+    "is", "are", "was", "were", "be", "been", "being",
+    "has", "have", "had", "do", "does", "did",
+    "his", "her", "its", "their", "our", "my", "your",
+    "this", "these", "those",
+}
 
 
 class SemanticCutter:
@@ -70,10 +103,12 @@ class SemanticCutter:
 
     def describe(self) -> str:
         source = "auto" if self._prefer_asr else self.source
+        verify = "on" if getattr(self.cfg, "semantic_verify", True) else "off"
         return (f"source={source}, lookahead={self.cfg.semantic_lookahead_words} "
                 f"words, confirm={self.cfg.semantic_confirm}, "
                 f"min={self.cfg.semantic_min_chars} chars, "
-                f"agree_pause={self.cfg.semantic_agree_pause_ms:.0f} ms")
+                f"agree_pause={self.cfg.semantic_agree_pause_ms:.0f} ms, "
+                f"verify={verify}")
 
     def reset(self) -> None:
         self._pending: Optional[int] = None
@@ -109,17 +144,28 @@ class SemanticCutter:
         self._require_upper_now = self.require_uppercase and from_asr
 
         lookahead = max(0, int(self.cfg.semantic_lookahead_words))
-        n = len(raw_words)
         gaps = self._gaps(words)
-        ends = []
-        for i in range(n):
-            if n - 1 - i < lookahead:
-                break
-            nxt = out_words[i + 1] if i + 1 < n else ""
-            if not self._is_sentence_end(out_words[i], nxt):
-                continue
-            gap = gaps[i] if gaps is not None and i < len(gaps) else None
-            ends.append((i, gap))
+        ends = self._candidates(out_words, gaps, lookahead,
+                                require_upper=self._require_upper_now)
+
+        # The recognizer's marks are hypotheses, not facts. Kroko commits a
+        # period before the next word has been decoded ("...from fossil."
+        # while "fuels" is still in flight); the lookahead buffer has already
+        # waited for those words, so use them: re-mark the whole window with
+        # the restorer and keep only the candidates it still stands behind.
+        # This costs no extra latency -- the wait is the lookahead itself.
+        if (ends and from_asr and self.punct is not None
+                and bool(getattr(self.cfg, "semantic_verify", True))):
+            verified = self._remark(stripped, raw_words)
+            if verified is None:
+                self._pending, self._hits = None, 0
+                return 0
+            n_ver = len(verified)
+            ends = [(i, gap) for (i, gap) in ends
+                    if self._is_sentence_end(
+                        verified[i],
+                        verified[i + 1] if i + 1 < n_ver else "",
+                        require_upper=False)]
         if not ends:
             self._pending, self._hits = None, 0
             return 0
@@ -167,8 +213,23 @@ class SemanticCutter:
                       "semantic cuts have nothing to work with "
                       "(use --semantic-source model with --punct-model)")
             return raw_words, True
+        out_words = self._remark(stripped, raw_words)
+        if out_words is None:
+            return None
+        return out_words, False
+
+    def _remark(self, stripped: str, raw_words):
+        """Re-punctuate the window from a mark-stripped copy, or None.
+
+        The restorer only *adds* marks: fed the recognizer's text verbatim it
+        decorates a premature period instead of removing it -- and the output
+        doubles marks ("world.."). Stripping first lets the model place the
+        marks itself, with the whole window -- including the lookahead words
+        that arrived after the candidate -- as context.
+        """
+        text = " ".join(_strip_word(w) for w in raw_words)
         try:
-            punctuated = self.punct.apply(stripped)
+            punctuated = self.punct.apply(text)
         except Exception as exc:
             # A punctuation failure may not take the pipeline down; semantic
             # cuts are an enhancement, not the only way to end a caption.
@@ -181,11 +242,31 @@ class SemanticCutter:
         # means the spacing repair failed, and no offset can be trusted.
         if not raw_words or len(raw_words) != len(out_words):
             return None
-        return out_words, False
+        return out_words
 
-    def _is_sentence_end(self, word: str, next_word: str) -> bool:
+    def _candidates(self, out_words, gaps, lookahead, require_upper):
+        """(word index, pause after it) for every sentence end leaving lookahead."""
+        ends = []
+        n = len(out_words)
+        for i in range(n):
+            if n - 1 - i < lookahead:
+                break
+            nxt = out_words[i + 1] if i + 1 < n else ""
+            if not self._is_sentence_end(out_words[i], nxt, require_upper):
+                continue
+            gap = gaps[i] if gaps is not None and i < len(gaps) else None
+            ends.append((i, gap))
+        return ends
+
+    def _is_sentence_end(self, word: str, next_word: str,
+                         require_upper=None) -> bool:
+        if require_upper is None:
+            require_upper = self._require_upper_now
         core = word.rstrip(_CLOSERS)
         if not core or core[-1] not in _TERMINAL:
+            return False
+        if (getattr(self.cfg, "semantic_tail_guard", True)
+                and core[:-1].lower() in _REFUSED_TAILS):
             return False
         if core[-1] == ".":
             bare = core[:-1]
@@ -195,7 +276,7 @@ class SemanticCutter:
                     return False
                 if _INITIAL.match(bare) or _ACRONYM.match(bare):
                     return False
-            if self._require_upper_now:
+            if require_upper:
                 nxt = next_word.lstrip(_CLOSERS).lstrip("([{").strip()
                 if not nxt or not nxt[0].isupper():
                     return False

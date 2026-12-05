@@ -74,6 +74,12 @@ class BLineConfig:
     # (the ASR endpoint or a forced commit) is the only splitter. Set this to
     # True to re-enable cutting a committed slice at the pauses inside it.
     split_on_pauses: bool = False
+    # One sentence per caption: at emit time, split a committed slice at the
+    # sentence marks it carries (the whole utterance has been seen by then, so
+    # the marks are the best evidence available). Two or three sentences that
+    # arrived in one slice become that many captions; pieces shorter than two
+    # words are glued to a neighbour.
+    sentence_units: bool = True
 
     # Semantic cuts: recognize a sentence end inside the draft and commit that
     # prefix early, so one caption is one sentence instead of one acoustic run.
@@ -97,6 +103,20 @@ class BLineConfig:
                                               # with a capital; "signal. the"
                                               # is not a boundary
     semantic_abbrev_guard: bool = True        # Dr. / U.S. / Inc. are not ends
+    # A sentence cannot end on a bare function word: "...the board has." is a
+    # draft that happened to stop, not a sentence. Closing words like
+    # has/was/the/of/to/with/and/his are refused as sentence-final words.
+    semantic_tail_guard: bool = True
+    # The recognizer's marks are hypotheses. With a restorer available, every
+    # ASR-mark candidate is re-checked on the whole window (marks stripped,
+    # model applied, lookahead words included) and dropped unless the model
+    # still places a sentence end on that word.
+    semantic_verify: bool = True
+    # Two caption ends may not fall closer together than this in audio time:
+    # closer ones are the same boundary seen repeatedly while the word clock
+    # lags the committed text, and cutting them cascaded into sub-second
+    # captions.
+    semantic_min_cut_gap_s: float = 0.3
 
     # Forced commits back off to a real pause instead of cutting wherever the
     # draft happens to end. 600 ms avoids the shallow ~0.4 s breath that used

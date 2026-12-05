@@ -235,6 +235,16 @@ The transcript JSON used by the mock recognizer looks like:
    committed/draft boundary moves; the endpoint still caps the utterance and
    `max_seg_seconds` remains the stall guard. `--no-semantic-cuts` restores the
    pure acoustic baseline for the A/B comparison.
+   With `--punct-model` loaded, ASR marks are *hypotheses*: each candidate is
+   re-checked on the whole window (marks stripped, model applied, lookahead
+   words included) and dropped unless the model still places a sentence end on
+   that word (`--no-semantic-verify` trusts the ASR marks instead). A
+   streaming decoder commits a period before the next word has arrived
+   ("...from fossil." while "fuels" is still in flight); the re-check gives it
+   the hindsight of the lookahead words with no extra delay. The restorer is
+   never fed already-punctuated text -- it only adds marks, so re-feeding
+   would decorate a premature period and double marks ("world..") -- and the
+   display path strips and re-marks committed captions the same way.
 10. **The transcript keeps everything and types itself out**: every finalized
    sentence is appended with its timestamp, its English text, and the Chinese
    translation underneath when MT is on. Text is revealed one character at a

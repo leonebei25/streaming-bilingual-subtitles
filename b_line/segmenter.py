@@ -19,10 +19,16 @@ ASR finalizes it or the stream ends.
 """
 from __future__ import annotations
 
+import os
 from typing import List, Optional
 
 from .config import BLineConfig
 from .types import ASRUpdate, Segment
+
+# LEIBEI_TRACE=1 prints one line per committed caption: its time span, word
+# count, the path that ended the draft, and the text. Off unless the variable
+# is set; used to attribute cuts when the output looks wrong.
+_TRACE = bool(os.environ.get("LEIBEI_TRACE"))
 
 
 def _slice_words(words, text: str, start: int, end: int):
@@ -76,7 +82,7 @@ class StablePrefixSegmenter:
             self.cur_start = onset
 
     def update(self, update: ASRUpdate, now_sec: float,
-               end_sec: Optional[float] = None) -> None:
+               end_sec: Optional[float] = None, reason: str = "") -> None:
         """Advance from one recognizer update.
 
         ``stable_chars`` may be pushed past what the recognizer itself
@@ -99,7 +105,8 @@ class StablePrefixSegmenter:
                                  start, stable)
             self.emitted = len(finalized)
             if new_text:
-                self._commit_sentences(new_text, words, now_sec, end_sec)
+                self._commit_sentences(new_text, words, now_sec, end_sec,
+                                       reason=reason)
                 committed = True
 
         # Everything after the finalized prefix is the live draft.
@@ -130,7 +137,8 @@ class StablePrefixSegmenter:
         return out
 
     def _commit_sentences(self, text: str, words, now_sec: float,
-                          end_sec: Optional[float] = None) -> None:
+                          end_sec: Optional[float] = None,
+                          reason: str = "") -> None:
         """Commit one finalized slice.
 
         By default the slice goes to the screen whole: the boundary that ended
@@ -147,13 +155,15 @@ class StablePrefixSegmenter:
         """
         if not getattr(self.cfg, "split_on_pauses", False):
             self._commit(self._sentence_text(text, words),
-                         self._boundary_time(words, end_sec, now_sec), words)
+                         self._boundary_time(words, end_sec, now_sec), words,
+                         reason=reason)
             return
 
         groups = self._group_by_gaps(words)
         if len(groups) <= 1:
             self._commit(self._sentence_text(text, words),
-                         self._boundary_time(words, end_sec, now_sec), words)
+                         self._boundary_time(words, end_sec, now_sec), words,
+                         reason=reason)
             return
 
         pieces = [(self._sentence_text(" ".join(w for w, _ in grp).strip(), grp), grp)
@@ -161,13 +171,14 @@ class StablePrefixSegmenter:
         pieces = [(p, grp) for p, grp in pieces if p]
         if len(pieces) <= 1:
             self._commit(self._sentence_text(text, words),
-                         self._boundary_time(words, end_sec, now_sec), words)
+                         self._boundary_time(words, end_sec, now_sec), words,
+                         reason=reason)
             return
 
         # With real word times, every piece ends where its own last word ended.
         if all(grp and grp[-1][1] is not None for _, grp in pieces):
             for piece, grp in pieces:
-                self._commit(piece, grp[-1][1], grp)
+                self._commit(piece, grp[-1][1], grp, reason=reason)
             return
 
         # No timings: spread the slice over [start, end] by character count.
@@ -260,7 +271,8 @@ class StablePrefixSegmenter:
             return t
         return t + "."
 
-    def _commit(self, text: str, end_sec: float, words=None) -> None:
+    def _commit(self, text: str, end_sec: float, words=None,
+                reason: str = "") -> None:
         # With no fresh VAD onset (two sentences inside one speech run), a
         # segment starts where the previous one ended: contiguous spans beat a
         # zero-length segment stamped at its own commit time.
@@ -282,12 +294,24 @@ class StablePrefixSegmenter:
             if s < est - 1.0:
                 s = max(self._last_end, est)
         e = float(end_sec)
-        # A VAD onset can also arrive after the word it was meant to open,
-        # which used to produce 0.05 s slivers ("Brief."). Keep a readable
-        # minimum instead of inventing nothing.
-        if text and e - s < 0.2:
-            s = max(self._last_end, e - 0.4)
+        # The word clock can lag the committed text: during a backlog burst the
+        # recognizer hands over text whose last word time sits behind the
+        # previous caption's end. Back-dating the start to e-0.4 chained five
+        # such captions into 0.05-0.14 s slivers on the Jetson. Give every
+        # caption a minimum duration proportional to its word count and
+        # stretch forward instead of backwards.
+        n_words = len(text.split()) if text else 0
+        if n_words:
+            min_dur = min(6.0, max(0.3, 0.22 * n_words))
+            if e - s < min_dur:
+                s = max(s, self._last_end)
+                e = s + min_dur
         e = max(e, s + 0.05)   # never a zero-length caption
+        if _TRACE:
+            print(f"[trace] commit {s:7.2f}-{e:7.2f} ({e - s:5.2f}s "
+                  f"{n_words:2d}w) reason={reason or '?'} "
+                  f"last_end={self._last_end:7.2f} text={text[:60]!r}",
+                  flush=True)
         self.pending.append(Segment(self.seg_id, s, e, text, self.last_conf))
         self.seg_id += 1
         self._last_end = e

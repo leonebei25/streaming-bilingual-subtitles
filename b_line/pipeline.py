@@ -16,8 +16,9 @@ from .config import BLineConfig
 from .mt import MTBackend
 from .segmenter import StablePrefixSegmenter, _slice_words
 from .semantic import SemanticCutter
-from .sentence import split_sentences
+from .sentence import split_sentences, split_sentence_units
 from .sources import FrameSource
+from .punct import strip_marks
 from .types import ASRUpdate, AudioFrame, Gap, SubtitleEvent
 from .vad import EnergyVAD
 
@@ -185,13 +186,30 @@ class SubtitlePipeline:
             cut = self.semantic.feed(draft, end, words=words)
             if cut > 0:
                 cut = min(cut, len(draft))
-                self.semantic_cut_count += 1
-                if getattr(self.semantic, "last_cut_acoustic", False):
-                    self.semantic_acoustic_cut_count += 1
+                # The offset was computed against this text, but the
+                # recognizer rewrites words as it goes; a cut that would land
+                # inside a token ("Employ|ees") snaps back to the nearest
+                # word boundary instead of splitting the word.
+                cut = self._snap_to_word(draft, cut)
+                if cut <= 0:
+                    self.segmenter.update(update, end, reason="endpoint")
+                    return
                 start = self.segmenter.cur_start
                 if start is None:
                     start = self.segmenter._last_end
                 cut_sec = self._cut_time(update, stable, cut, end, start)
+                # Two sentence ends closer than this are almost always one
+                # boundary seen several times while the word clock lags the
+                # committed text; cutting them produced the sub-second
+                # caption cascades on the Jetson (five blocks inside 0.4 s).
+                gap = float(getattr(self.cfg, "semantic_min_cut_gap_s", 0.3))
+                if (self.segmenter._last_end > 0
+                        and cut_sec < self.segmenter._last_end + gap):
+                    self.segmenter.update(update, end, reason="endpoint")
+                    return
+                self.semantic_cut_count += 1
+                if getattr(self.semantic, "last_cut_acoustic", False):
+                    self.semantic_acoustic_cut_count += 1
                 update = ASRUpdate(
                     text=update.text,
                     stable_chars=stable + cut,
@@ -199,9 +217,23 @@ class SubtitlePipeline:
                     finalized=update.finalized,
                     words=getattr(update, "words", None),
                 )
-                self.segmenter.update(update, end, end_sec=cut_sec)
+                self.segmenter.update(update, end, end_sec=cut_sec,
+                                          reason="semantic")
                 return
-        self.segmenter.update(update, end)
+        self.segmenter.update(update, end, reason="endpoint")
+
+    @staticmethod
+    def _snap_to_word(draft: str, cut: int) -> int:
+        """Move a character offset back to the nearest word boundary."""
+        while cut > 0:
+            before = draft[cut - 1]
+            after = draft[cut] if cut < len(draft) else " "
+            if before.isspace() or before in ".,!?;:\"'”’)":
+                return cut
+            if after == " ":
+                return cut
+            cut -= 1
+        return 0
 
     @staticmethod
     def _cut_time(update: ASRUpdate, stable: int, cut_rel: int,
@@ -262,7 +294,7 @@ class SubtitlePipeline:
                 update = None
             if isinstance(update, ASRUpdate):
                 hit = True
-                seg.update(update, now_sec)
+                seg.update(update, now_sec, reason="force")
                 self.live_text = seg.partial
                 for s in seg.pop():
                     self._emit(s)
@@ -337,6 +369,11 @@ class SubtitlePipeline:
         # impossible boundary; let the hard-cut path handle that case.
         if not (seg._last_end - 0.05 <= cut_sec <= now_sec + 0.5):
             return False
+        # Same spacing rule as semantic cuts: two captions may not end within
+        # a few tenths of a second of each other.
+        gap = float(getattr(self.cfg, "semantic_min_cut_gap_s", 0.3))
+        if cut_sec < seg._last_end + gap:
+            return False
 
         cut_update = ASRUpdate(
             text=update.text,
@@ -345,7 +382,7 @@ class SubtitlePipeline:
             finalized=update.finalized,
             words=getattr(update, "words", None),
         )
-        seg.update(cut_update, now_sec, end_sec=cut_sec)
+        seg.update(cut_update, now_sec, end_sec=cut_sec, reason="pause")
         self.live_text = seg.partial
         for s in seg.pop():
             self._emit(s)
@@ -372,9 +409,16 @@ class SubtitlePipeline:
         With ``split_on_pauses`` enabled the slice is split into sentence-sized
         parts instead, and its time span is spread over them by length.
         """
-        text = self.punct.restore(seg.text_en) if self.punct is not None else seg.text_en
+        text = (self.punct.restore(strip_marks(seg.text_en))
+                if self.punct is not None else seg.text_en)
         if getattr(self.cfg, "split_on_pauses", False):
             parts = split_sentences(text, max_chars=self.cfg.max_seg_chars)
+        elif getattr(self.cfg, "sentence_units", False):
+            # One sentence per caption: a committed slice that gathered two or
+            # three sentences (endpoint fired late, or a forced cut landed in
+            # the middle) is split at the marks now that the whole utterance
+            # has been seen. Timestamps are spread over the pieces by length.
+            parts = split_sentence_units(text)
         else:
             parts = [text] if text.strip() else []
         if not parts:

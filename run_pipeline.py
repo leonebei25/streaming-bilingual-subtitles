@@ -347,6 +347,13 @@ def main(argv=None):
     ap.add_argument("--semantic-agree-pause-ms", type=float, default=120.0,
                     help="pause after the sentence-final word that makes one "
                          "sighting enough (default 120 ms)")
+    ap.add_argument("--semantic-verify", dest="semantic_verify",
+                    action="store_true", default=True,
+                    help="re-check ASR sentence marks with --punct-model on the "
+                         "whole window before cutting (default on)")
+    ap.add_argument("--no-semantic-verify", dest="semantic_verify",
+                    action="store_false",
+                    help="trust the ASR marks without re-checking them")
     ap.add_argument("--force-pause-ms", type=float, default=600.0,
                     help="when a draft must be forced, back off to the latest "
                          "pause at least this long (default 600 ms)")
@@ -390,6 +397,7 @@ def main(argv=None):
         semantic_confirm=args.semantic_confirm,
         semantic_min_chars=args.semantic_min_chars,
         semantic_agree_pause_ms=args.semantic_agree_pause_ms,
+        semantic_verify=args.semantic_verify,
         force_pause_ms=args.force_pause_ms,
         force_min_chars=args.force_min_chars,
         enable_endpoint_detection=not args.no_endpoint,
@@ -448,7 +456,8 @@ def main(argv=None):
         print(f"semantic cuts: on (source {src_label}, "
               f"lookahead {cfg.semantic_lookahead_words} words, "
               f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars, "
-              f"agree pause {cfg.semantic_agree_pause_ms:.0f} ms)")
+              f"agree pause {cfg.semantic_agree_pause_ms:.0f} ms, "
+              f"verify {'on' if cfg.semantic_verify and punct is not None else 'off'})")
     else:
         print("semantic cuts: off (acoustic endpoint/pause only)")
     # No punctuation model: each committed caption only gets a full stop.
