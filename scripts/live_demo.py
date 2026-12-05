@@ -298,15 +298,36 @@ def build_parser():
                     help="punctuation model: a directory or a .onnx file. A dir "
                          "containing bpe.vocab uses the online English CNN-BiLSTM; "
                          "anything else uses the offline zh+en CT-Transformer")
-    ap.add_argument("--semantic-cuts", action="store_true",
-                    help="commit a caption as soon as a stable sentence end appears "
-                         "inside the draft (needs --punct-model)")
+    ap.add_argument("--semantic-cuts", dest="semantic_cuts", action="store_true",
+                    default=True,
+                    help="commit a caption when a sentence end appears inside "
+                         "the draft (default on; semantic + acoustic)")
+    ap.add_argument("--no-semantic-cuts", dest="semantic_cuts",
+                    action="store_false",
+                    help="disable semantic cuts; keep the pure acoustic "
+                         "endpoint/pause baseline")
+    ap.add_argument("--semantic-source", choices=("auto", "asr", "model"),
+                    default="auto",
+                    help="where sentence marks come from: auto (ASR text if it "
+                         "has punctuation, else --punct-model), asr, or model "
+                         "(default auto)")
     ap.add_argument("--semantic-lookahead", type=int, default=8,
                     help="words that must remain after a candidate cut (default 8)")
     ap.add_argument("--semantic-confirm", type=int, default=2,
                     help="consecutive runs that must agree on the cut (default 2)")
     ap.add_argument("--semantic-min-chars", type=int, default=24,
                     help="do not look for a cut below this draft size (default 24)")
+    ap.add_argument("--semantic-agree-pause-ms", type=float, default=120.0,
+                    help="a pause at least this long after the sentence-final "
+                         "word makes one sighting enough (default 120 ms)")
+    ap.add_argument("--semantic-verify", dest="semantic_verify",
+                    action="store_true", default=True,
+                    help="re-check ASR sentence marks with --punct-model on the "
+                         "whole window (lookahead words included) before cutting "
+                         "(default on)")
+    ap.add_argument("--no-semantic-verify", dest="semantic_verify",
+                    action="store_false",
+                    help="trust the ASR marks without re-checking them")
     ap.add_argument("--force-pause-ms", type=float, default=600.0,
                     help="when a draft must be forced, back off to the latest "
                          "pause at least this long (default 600 ms)")
@@ -349,9 +370,9 @@ def build_parser():
                     help="force a caption once a draft reaches this many characters "
                          "(default 0 = no character cap); length is then bounded by "
                          "--max-seg-seconds and sherpa's rule3")
-    ap.add_argument("--max-seg-seconds", type=float, default=15.0,
+    ap.add_argument("--max-seg-seconds", type=float, default=12.0,
                     help="force a caption once a draft has been growing this long "
-                         "(default 15 s); longer keeps a sentence together")
+                         "(default 12 s; shorter cuts latency but fragments more)")
     ap.add_argument("--roll-chars", type=int, default=ROLL_CHARS,
                     help="characters of the unfinished sentence kept visible in the "
                          "live line before the oldest words scroll off (default 240; "
@@ -899,8 +920,10 @@ def main(argv=None):
         except Exception as exc:  # noqa: BLE001
             raise SystemExit(f"cannot list audio devices: {exc}")
         return 0
-    if args.semantic_cuts and not args.punct_model:
-        raise SystemExit("--semantic-cuts needs --punct-model <dir or model.onnx>")
+    if (args.semantic_cuts and args.semantic_source == "model"
+            and not args.punct_model):
+        raise SystemExit("--semantic-source model needs --punct-model "
+                         "<dir or model.onnx>")
     live_input = bool(args.mic or args.pcm_stdin)
     if not live_input:
         if not args.video:
@@ -928,9 +951,12 @@ def main(argv=None):
         sentence_min_chars=args.sentence_min_chars,
         split_on_pauses=args.split_on_pauses,
         semantic_cuts=args.semantic_cuts,
+        semantic_source=args.semantic_source,
         semantic_lookahead_words=args.semantic_lookahead,
         semantic_confirm=args.semantic_confirm,
         semantic_min_chars=args.semantic_min_chars,
+        semantic_agree_pause_ms=args.semantic_agree_pause_ms,
+        semantic_verify=args.semantic_verify,
         force_pause_ms=args.force_pause_ms,
         force_min_chars=args.force_min_chars,
         enable_endpoint_detection=not args.no_endpoint,
@@ -973,8 +999,19 @@ def main(argv=None):
         punct = PunctRestorer(args.punct_model)
         cfg.punct_model = punct.describe()
     if args.semantic_cuts:
-        say(f"semantic cuts: on (lookahead {cfg.semantic_lookahead_words} words, "
-              f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars)")
+        src_label = args.semantic_source
+        if src_label == "auto":
+            src_label = ("auto (ASR marks when present, else punct model)"
+                         if punct is not None else "auto (ASR marks)")
+        elif src_label == "model" and punct is None:
+            src_label = "asr (no punct model)"
+        say(f"semantic cuts: on (source {src_label}, "
+              f"lookahead {cfg.semantic_lookahead_words} words, "
+              f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars, "
+              f"agree pause {cfg.semantic_agree_pause_ms:.0f} ms, "
+              f"verify {'on' if cfg.semantic_verify and punct is not None else 'off'})")
+    else:
+        say("semantic cuts: off (acoustic endpoint/pause only)")
     # The recognizer emits no punctuation. With no punctuation model installed,
     # each committed sentence gets a full stop and nothing else -- commas
     # guessed from pauses read as wrong. Install --punct-model for real marks.
@@ -1190,6 +1227,7 @@ def main(argv=None):
                       f"last=none ep={getattr(pipe.asr, 'endpoint_count', 0)} "
                       f"forced={getattr(pipe.asr, 'force_count', 0)} "
                       f"cuts={getattr(pipe, 'semantic_cut_count', 0)} "
+                      f"acuts={getattr(pipe, 'semantic_acoustic_cut_count', 0)} "
                       f"pcuts={getattr(pipe, 'pause_cut_count', 0)}")
             else:
                 print(f"[dbg] t={now_audio:6.2f}s events={len(events)} "
@@ -1202,6 +1240,7 @@ def main(argv=None):
                       f"ep={getattr(pipe.asr, 'endpoint_count', 0)} "
                       f"forced={getattr(pipe.asr, 'force_count', 0)} "
                       f"cuts={getattr(pipe, 'semantic_cut_count', 0)} "
+                      f"acuts={getattr(pipe, 'semantic_acoustic_cut_count', 0)} "
                       f"pcuts={getattr(pipe, 'pause_cut_count', 0)} "
                       f"draft={len(getattr(pipe, 'live_text', '') or '')}")
 
@@ -1298,6 +1337,7 @@ def main(argv=None):
               f"forced={getattr(pipe.asr, 'force_count', 0)} "
               f"streams={getattr(pipe.asr, 'stream_count', 0)} "
               f"semantic_cuts={getattr(pipe, 'semantic_cut_count', 0)} "
+              f"(acoustic {getattr(pipe, 'semantic_acoustic_cut_count', 0)}) "
               f"pause_cuts={getattr(pipe, 'pause_cut_count', 0)}")
     return 0
 

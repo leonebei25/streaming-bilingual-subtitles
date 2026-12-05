@@ -262,9 +262,9 @@ def main(argv=None):
     ap.add_argument("--max-seg-chars", type=int, default=0,
                     help="force a caption at this many draft characters "
                          "(default 0 = no character cap)")
-    ap.add_argument("--max-seg-seconds", type=float, default=15.0,
+    ap.add_argument("--max-seg-seconds", type=float, default=12.0,
                     help="force a caption once a draft has been growing this long "
-                         "(default 15 s; pass 6 for tighter latency evidence)")
+                         "(default 12 s; pass 5 for tighter latency evidence)")
     ap.add_argument("--sentence-gap-ms", type=float, default=800.0,
                     help="with --split-on-pauses: word gap that counts as a "
                          "sentence boundary")
@@ -328,15 +328,32 @@ def main(argv=None):
                     help="punctuation model: a directory or a .onnx file. A dir "
                          "containing bpe.vocab uses the online English CNN-BiLSTM; "
                          "anything else uses the offline zh+en CT-Transformer")
-    ap.add_argument("--semantic-cuts", action="store_true",
-                    help="commit a caption when a stable sentence end appears "
-                         "inside the draft (needs --punct-model)")
+    ap.add_argument("--semantic-cuts", dest="semantic_cuts", action="store_true",
+                    default=True,
+                    help="commit a caption when a sentence end appears inside "
+                         "the draft (default on; semantic + acoustic)")
+    ap.add_argument("--no-semantic-cuts", dest="semantic_cuts",
+                    action="store_false",
+                    help="disable semantic cuts; keep the pure acoustic baseline")
+    ap.add_argument("--semantic-source", choices=("auto", "asr", "model"),
+                    default="auto",
+                    help="where sentence marks come from (default auto)")
     ap.add_argument("--semantic-lookahead", type=int, default=8,
                     help="words that must remain after a candidate cut (default 8)")
     ap.add_argument("--semantic-confirm", type=int, default=2,
                     help="consecutive runs that must agree on the cut (default 2)")
     ap.add_argument("--semantic-min-chars", type=int, default=24,
                     help="do not look for a cut below this draft size (default 24)")
+    ap.add_argument("--semantic-agree-pause-ms", type=float, default=120.0,
+                    help="pause after the sentence-final word that makes one "
+                         "sighting enough (default 120 ms)")
+    ap.add_argument("--semantic-verify", dest="semantic_verify",
+                    action="store_true", default=True,
+                    help="re-check ASR sentence marks with --punct-model on the "
+                         "whole window before cutting (default on)")
+    ap.add_argument("--no-semantic-verify", dest="semantic_verify",
+                    action="store_false",
+                    help="trust the ASR marks without re-checking them")
     ap.add_argument("--force-pause-ms", type=float, default=600.0,
                     help="when a draft must be forced, back off to the latest "
                          "pause at least this long (default 600 ms)")
@@ -349,8 +366,10 @@ def main(argv=None):
                     help="length of the generated test video (0 = stream duration)")
     ap.add_argument("--font", help="path to a CJK font for burning subtitles")
     args = ap.parse_args(argv)
-    if args.semantic_cuts and not args.punct_model:
-        raise SystemExit("--semantic-cuts needs --punct-model <dir or model.onnx>")
+    if (args.semantic_cuts and args.semantic_source == "model"
+            and not args.punct_model):
+        raise SystemExit("--semantic-source model needs --punct-model "
+                         "<dir or model.onnx>")
 
     if args.asr == "sherpa":
         if not args.asr_model_dir:
@@ -373,9 +392,12 @@ def main(argv=None):
         sentence_min_chars=args.sentence_min_chars,
         split_on_pauses=args.split_on_pauses,
         semantic_cuts=args.semantic_cuts,
+        semantic_source=args.semantic_source,
         semantic_lookahead_words=args.semantic_lookahead,
         semantic_confirm=args.semantic_confirm,
         semantic_min_chars=args.semantic_min_chars,
+        semantic_agree_pause_ms=args.semantic_agree_pause_ms,
+        semantic_verify=args.semantic_verify,
         force_pause_ms=args.force_pause_ms,
         force_min_chars=args.force_min_chars,
         enable_endpoint_detection=not args.no_endpoint,
@@ -425,8 +447,19 @@ def main(argv=None):
         punct = PunctRestorer(args.punct_model)
         cfg.punct_model = punct.describe()
     if args.semantic_cuts:
-        print(f"semantic cuts: on (lookahead {cfg.semantic_lookahead_words} words, "
-              f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars)")
+        src_label = args.semantic_source
+        if src_label == "auto":
+            src_label = ("auto (ASR marks when present, else punct model)"
+                         if punct is not None else "auto (ASR marks)")
+        elif src_label == "model" and punct is None:
+            src_label = "asr (no punct model)"
+        print(f"semantic cuts: on (source {src_label}, "
+              f"lookahead {cfg.semantic_lookahead_words} words, "
+              f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars, "
+              f"agree pause {cfg.semantic_agree_pause_ms:.0f} ms, "
+              f"verify {'on' if cfg.semantic_verify and punct is not None else 'off'})")
+    else:
+        print("semantic cuts: off (acoustic endpoint/pause only)")
     # No punctuation model: each committed caption only gets a full stop.
     # Commas guessed from pauses read as wrong, so none are invented.
     cfg.rule_punctuation = punct is None
@@ -470,6 +503,8 @@ def main(argv=None):
             "forced": getattr(asr, "force_count", 0),
             "streams": getattr(asr, "stream_count", 0),
             "semantic_cuts": getattr(pipe, "semantic_cut_count", 0),
+            "semantic_acoustic_cuts": getattr(
+                pipe, "semantic_acoustic_cut_count", 0),
             "pause_cuts": getattr(pipe, "pause_cut_count", 0),
         }))
 

@@ -52,17 +52,23 @@ class TestSplitSentences(unittest.TestCase):
 
 
 class TestPipelineSentenceEvents(unittest.TestCase):
-    def test_slice_is_one_event_by_default(self):
+    def test_slice_splits_at_sentence_marks_by_default(self):
         cfg = BLineConfig()
         pipe = SubtitlePipeline(cfg, ScriptedASR([], cfg), IdentityMT())
         pipe._emit(Segment(0, 0.0, 4.0, "First sentence. Second sentence.", 1.0))
 
-        self.assertEqual(len(pipe.events), 1,
-                         "one draft run on screen must become one caption")
-        event = pipe.events[0]
-        self.assertEqual(event.text_en, "First sentence. Second sentence.")
-        self.assertAlmostEqual(event.t_start, 0.0)
-        self.assertAlmostEqual(event.t_end, 4.0)
+        self.assertEqual([e.text_en for e in pipe.events],
+                         ["First sentence.", "Second sentence."])
+        self.assertAlmostEqual(pipe.events[0].t_start, 0.0)
+        self.assertAlmostEqual(pipe.events[-1].t_end, 4.0)
+
+    def test_sentence_units_can_be_disabled(self):
+        cfg = BLineConfig(sentence_units=False)
+        pipe = SubtitlePipeline(cfg, ScriptedASR([], cfg), IdentityMT())
+        pipe._emit(Segment(0, 0.0, 4.0, "First sentence. Second sentence.", 1.0))
+
+        self.assertEqual(len(pipe.events), 1)
+        self.assertAlmostEqual(pipe.events[0].t_end, 4.0)
 
     def test_split_on_pauses_emits_one_event_per_sentence(self):
         cfg = BLineConfig(split_on_pauses=True)
