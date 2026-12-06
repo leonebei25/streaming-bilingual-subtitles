@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Run the A/B subtitle pipeline on an audio stream.
+"""Run the A/B/C subtitle pipeline on an audio stream.
 
-A and B share one path and differ only in `--enhance`:
+All three share one path and differ only in `--enhance`:
   A: --enhance none
   B: --enhance spectral (or wiener)
+  C: --enhance denoise (pretrained causal model via sherpa-onnx)
 
 Examples:
   python run_pipeline.py --synth --enhance none --link --link-loss 0.05
   python run_pipeline.py --synth --enhance spectral --link --link-loss 0.05
+  python run_pipeline.py --wav in.wav --asr sherpa --mt ct2 \
+      --enhance denoise --denoise-model models/denoise/dpdfnet2.onnx \
+      --video-out out.mp4 --out run.json
   python run_pipeline.py --wav in.wav --script script.json --asr sherpa \
       --asr-model-dir models/sherpa-en --mt opus --enhance spectral \
       --video-out out.mp4 --out run.json
@@ -22,7 +26,9 @@ from pathlib import Path
 
 from a_line.enhance import (
     BypassEnhancer,
+    SherpaDenoiser,
     SpectralSubtractionEnhancer,
+    default_model_path,
 )
 from a_line.enhance.source import EnhancedFrameSource
 from a_line.link import LinkConfig, LinkSource
@@ -155,13 +161,16 @@ def probe_mic(src, seconds: float) -> None:
 def build_enhancer(args, cfg: BLineConfig):
     if args.enhance == "none":
         return BypassEnhancer()
-    if args.enhance == "spectral":
+    if args.enhance in ("spectral", "wiener"):
         return SpectralSubtractionEnhancer(
-            sample_rate=cfg.sample_rate, method="spectral"
+            sample_rate=cfg.sample_rate, method=args.enhance
         )
-    if args.enhance == "wiener":
-        return SpectralSubtractionEnhancer(
-            sample_rate=cfg.sample_rate, method="wiener"
+    if args.enhance == "denoise":
+        return SherpaDenoiser(
+            args.denoise_model or default_model_path(),
+            kind=args.denoise_kind,
+            num_threads=args.denoise_threads,
+            sample_rate=cfg.sample_rate,
         )
     raise SystemExit(f"unknown enhancement: {args.enhance}")
 
@@ -274,9 +283,16 @@ def main(argv=None):
                     help="split a committed draft at pauses inside it (off by "
                          "default: one draft run = one caption)")
 
-    ap.add_argument("--enhance", choices=["none", "spectral", "wiener"],
-                    default="none", help="A=none, B=spectral/wiener")
-    ap.add_argument("--enhance-block-ms", type=float, default=320.0)
+    ap.add_argument("--enhance", choices=["none", "spectral", "wiener", "denoise"],
+                    default="none",
+                    help="A=none, B=spectral/wiener, C=denoise (pretrained)")
+    ap.add_argument("--enhance-block-ms", type=float, default=None,
+                    help="enhancer block in ms (default 320, or 32 for denoise)")
+    ap.add_argument("--denoise-model", default=None,
+                    help="gtcrn/dpdfnet onnx path (default models/denoise/*)")
+    ap.add_argument("--denoise-kind", default="auto",
+                    choices=["auto", "gtcrn", "dpdfnet", "voxlock"])
+    ap.add_argument("--denoise-threads", type=int, default=2)
 
     ap.add_argument("--link", action="store_true", help="wrap the source in a packet link")
     ap.add_argument("--link-packet-ms", type=float, default=20.0)
@@ -419,16 +435,20 @@ def main(argv=None):
     if link_cfg is not None:
         source = LinkSource(source, link_cfg, cfg.sample_rate)
 
+    enhance_block_ms = args.enhance_block_ms
+    if enhance_block_ms is None:
+        enhance_block_ms = 32.0 if args.enhance == "denoise" else 320.0
     enhancer = build_enhancer(args, cfg)
     if args.enhance != "none":
         source = EnhancedFrameSource(
             source,
             enhancer,
             cfg.sample_rate,
-            block_ms=args.enhance_block_ms,
+            block_ms=enhance_block_ms,
         )
     enhance_delay_ms = float(getattr(enhancer, "algorithmic_delay_ms", 0.0))
-    enhance_block_ms = args.enhance_block_ms if args.enhance != "none" else 0.0
+    if args.enhance == "none":
+        enhance_block_ms = 0.0
 
     asr = build_asr(args, cfg, entries)
     if args.asr == "sherpa":
@@ -493,6 +513,9 @@ def main(argv=None):
     print("---")
     print("enhance:", args.enhance,
           f"(algorithmic {enhance_delay_ms:.1f} ms, block {enhance_block_ms:.1f} ms)")
+    describe = getattr(enhancer, "describe", None)
+    if describe is not None:
+        print("denoise:", json.dumps(describe(), ensure_ascii=False))
     if link_cfg is not None:
         print("link:", json.dumps(asdict(link_cfg), ensure_ascii=False))
     print("config_hash:", cfg.freeze())
@@ -516,6 +539,8 @@ def main(argv=None):
                 "enhance": args.enhance,
                 "enhance_delay_ms": enhance_delay_ms,
                 "enhance_block_ms": enhance_block_ms,
+                "enhance_detail": (enhancer.describe()
+                                   if hasattr(enhancer, "describe") else None),
                 "link": asdict(link_cfg) if link_cfg is not None else None,
                 "events": [e.to_dict() for e in events],
                 "metrics": met,

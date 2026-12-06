@@ -51,7 +51,12 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from a_line.enhance import BypassEnhancer, SpectralSubtractionEnhancer
+from a_line.enhance import (
+    BypassEnhancer,
+    SherpaDenoiser,
+    SpectralSubtractionEnhancer,
+    default_model_path,
+)
 from a_line.enhance.source import EnhancedFrameSource
 from a_line.link import LinkConfig, LinkSource
 from a_line.video import find_cjk_font
@@ -337,8 +342,16 @@ def build_parser():
                     help="leave the ASR text exactly as emitted: no sentence-end "
                          "full stop either")
 
-    ap.add_argument("--enhance", choices=["none", "spectral", "wiener"], default="none")
-    ap.add_argument("--enhance-block-ms", type=float, default=320.0)
+    ap.add_argument("--enhance", choices=["none", "spectral", "wiener", "denoise"],
+                    default="none",
+                    help="C chain: denoise (pretrained GTCRN/DPDFNet)")
+    ap.add_argument("--enhance-block-ms", type=float, default=None,
+                    help="enhancer block in ms (default 320, or 32 for denoise)")
+    ap.add_argument("--denoise-model", default=None,
+                    help="gtcrn/dpdfnet onnx path (default models/denoise/*)")
+    ap.add_argument("--denoise-kind", default="auto",
+                    choices=["auto", "gtcrn", "dpdfnet", "voxlock"])
+    ap.add_argument("--denoise-threads", type=int, default=2)
 
     ap.add_argument("--link", action="store_true")
     ap.add_argument("--link-loss", type=float, default=0.0)
@@ -1019,6 +1032,16 @@ def main(argv=None):
 
     if args.enhance == "none":
         enhancer = BypassEnhancer()
+    elif args.enhance == "denoise":
+        enhancer = SherpaDenoiser(
+            args.denoise_model or default_model_path(),
+            kind=args.denoise_kind,
+            num_threads=args.denoise_threads,
+            sample_rate=cfg.sample_rate,
+        )
+        d = enhancer.describe()
+        say(f"denoise: {d['model']} ({d['kind']}, "
+            f"delay {d['delay_ms']:.1f} ms, threads {d['threads']})")
     else:
         enhancer = SpectralSubtractionEnhancer(
             sample_rate=cfg.sample_rate, method=args.enhance
@@ -1046,8 +1069,11 @@ def main(argv=None):
             cfg.sample_rate,
         )
     if args.enhance != "none":
+        block_ms = args.enhance_block_ms
+        if block_ms is None:
+            block_ms = 32.0 if args.enhance == "denoise" else 320.0
         source = EnhancedFrameSource(
-            source, enhancer, cfg.sample_rate, block_ms=args.enhance_block_ms
+            source, enhancer, cfg.sample_rate, block_ms=block_ms
         )
 
     pipe = SubtitlePipeline(cfg, asr, mt, punct=punct)

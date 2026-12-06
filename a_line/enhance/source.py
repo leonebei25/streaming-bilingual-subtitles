@@ -35,6 +35,12 @@ class EnhancedFrameSource(FrameSource):
         self.enhancer = enhancer
         self.sample_rate = int(sample_rate)
         self.block_len = max(1, int(round(self.sample_rate * block_ms / 1000.0)))
+        # A frame-based enhancer (the sherpa denoiser) only emits whole frames;
+        # an unaligned block would leave it a few samples short every block and
+        # `_flush` would paper over that with silence. Round down instead.
+        align = int(getattr(enhancer, "frame_shift", 0) or 0)
+        if align > 1:
+            self.block_len = max(align, (self.block_len // align) * align)
 
         self._pending: List[Item] = []
         self._frames: List[AudioFrame] = []
