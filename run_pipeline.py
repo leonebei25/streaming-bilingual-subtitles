@@ -221,8 +221,8 @@ def build_mt(args):
     if args.mt == "ct2":
         return CT2MT(
             model_dir=args.mt_model or _default_ct2_dir(),
-            device=args.mt_device or "cpu",
-            compute_type=args.mt_compute_type,
+            device=args.mt_device or "auto",
+            compute_type=args.mt_compute_type or "auto",
             beam_size=args.mt_beams,
             intra_threads=args.mt_threads,
             use_context=args.mt_context,
@@ -332,9 +332,11 @@ def main(argv=None):
                     help="model directory; the default depends on --mt "
                          "(models/opus-mt-en-zh-ct2 for ct2, "
                          "Helsinki-NLP/opus-mt-en-zh for opus)")
-    ap.add_argument("--mt-device", default=None)
-    ap.add_argument("--mt-compute-type", default="int8",
-                    help="ct2 weights (default: int8)")
+    ap.add_argument("--mt-device", default=None,
+                    help="auto (default), cpu or cuda for the ct2 backend")
+    ap.add_argument("--mt-compute-type", default="auto",
+                    help="ct2 weights (default: auto -- int8 on cpu, "
+                         "int8_float16 on cuda)")
     ap.add_argument("--mt-threads", type=int, default=0,
                     help="ct2 intra-op threads (0 = auto; 4-6 on the Orin Nano)")
     ap.add_argument("--mt-beams", type=int, default=4,
@@ -461,6 +463,21 @@ def main(argv=None):
         mt = build_mt(args)
     except Exception as exc:
         raise SystemExit(f"cannot build MT backend {args.mt!r}: {exc}")
+    if args.mt in ("ct2", "opus"):
+        try:
+            warm_s = mt.warmup()
+        except Exception as exc:
+            raise SystemExit(f"the MT backend failed its warm-up: {exc}")
+        if args.mt == "ct2":
+            gpu = f" gpu={mt.cuda_name}" if getattr(mt, "cuda_name", "") else ""
+            print(f"translation: {mt.describe()}{gpu}; {args.mt_model or _default_ct2_dir()}")
+            cfg.mt_model = (f"{mt_snapshot}@{mt.device}:{mt.compute_type}"
+                            f"/b{mt.beam_size}")
+        else:
+            print(f"translation: opus on {getattr(mt, '_device', '?')}; "
+                  f"beams={mt.num_beams}")
+            cfg.mt_model = f"{mt_snapshot}@{getattr(mt, '_device', '?')}"
+        print(f"translation warm-up: {warm_s * 1000:.0f} ms")
     punct = None
     if args.punct_model:
         from b_line.punct import PunctRestorer

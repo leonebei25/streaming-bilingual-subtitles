@@ -39,3 +39,9 @@ vendor/
 # Editor / OS
 .idea/
 .vscode/
+
+# CTranslate2 CUDA source build artifacts (scripts/build_ct2_cuda.sh)
+ct2-src/
+ct2-src.tgz
+mt_gpu_code.tgz
+cmake-*.whl
