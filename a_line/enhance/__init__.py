@@ -2,11 +2,18 @@
 
 A: BypassEnhancer (no processing)
 B: SpectralSubtractionEnhancer (traditional, no training)
-C: a trained causal mask network, added later behind the same interface.
+C: SherpaDenoiser (pretrained causal mask network, sherpa-onnx runtime)
 """
 
 from .base import Enhancer
 from .bypass import BypassEnhancer
+from .denoise import SherpaDenoiser, default_model_path
 from .spectral import SpectralSubtractionEnhancer
 
-__all__ = ["Enhancer", "BypassEnhancer", "SpectralSubtractionEnhancer"]
+__all__ = [
+    "Enhancer",
+    "BypassEnhancer",
+    "SherpaDenoiser",
+    "SpectralSubtractionEnhancer",
+    "default_model_path",
+]

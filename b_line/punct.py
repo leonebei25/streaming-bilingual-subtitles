@@ -34,6 +34,26 @@ _OFFLINE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/"
     "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12.tar.bz2"
 )
+_MARKS = ".,!?;:…"
+
+
+def strip_marks(text: Optional[str]) -> str:
+    """Remove attached sentence marks before re-punctuating.
+
+    ``PunctRestorer`` only *adds* marks: given already-punctuated text it
+    keeps marks the recognizer may have placed prematurely and doubles the
+    ones it re-inserts ("world.."). Both the semantic cutter and the display
+    path therefore strip first and let the model mark the text from scratch.
+    Word-internal marks (``U.S.``) are untouched, so word counts never change.
+    """
+    t = (text or "").strip()
+    if not t:
+        return ""
+    words = []
+    for word in t.split():
+        bare = word.strip(_MARKS + "\"'”’»)]}")
+        words.append(bare or word)
+    return " ".join(words)
 
 
 def _repair_online_spacing(src: str, out: str) -> str:

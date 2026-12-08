@@ -51,7 +51,12 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from a_line.enhance import BypassEnhancer, SpectralSubtractionEnhancer
+from a_line.enhance import (
+    BypassEnhancer,
+    SherpaDenoiser,
+    SpectralSubtractionEnhancer,
+    default_model_path,
+)
 from a_line.enhance.source import EnhancedFrameSource
 from a_line.link import LinkConfig, LinkSource
 from a_line.video import find_cjk_font
@@ -285,10 +290,12 @@ def build_parser():
     ap.add_argument("--mt-model", default=None,
                     help="model directory (default: models/opus-mt-en-zh-ct2 "
                          "for ct2, models/opus-mt-en-zh for opus)")
-    ap.add_argument("--mt-device", default=None, help="cpu (default) or cuda")
-    ap.add_argument("--mt-compute-type", default="int8",
-                    help="ct2 weights (default: int8); float32 costs speed but "
-                         "recovers a little accuracy")
+    ap.add_argument("--mt-device", default=None,
+                    help="auto (default: cuda when the CTranslate2 build has a "
+                         "CUDA device, else cpu), cpu, or cuda")
+    ap.add_argument("--mt-compute-type", default="auto",
+                    help="ct2 weights: auto (int8 on cpu, int8_float16 on "
+                         "cuda), int8, int8_float16, float16, float32")
     ap.add_argument("--mt-threads", type=int, default=0,
                     help="ct2 intra-op threads (0 = auto; 4-6 on the Orin Nano)")
     ap.add_argument("--mt-beams", type=int, default=4,
@@ -298,15 +305,36 @@ def build_parser():
                     help="punctuation model: a directory or a .onnx file. A dir "
                          "containing bpe.vocab uses the online English CNN-BiLSTM; "
                          "anything else uses the offline zh+en CT-Transformer")
-    ap.add_argument("--semantic-cuts", action="store_true",
-                    help="commit a caption as soon as a stable sentence end appears "
-                         "inside the draft (needs --punct-model)")
+    ap.add_argument("--semantic-cuts", dest="semantic_cuts", action="store_true",
+                    default=True,
+                    help="commit a caption when a sentence end appears inside "
+                         "the draft (default on; semantic + acoustic)")
+    ap.add_argument("--no-semantic-cuts", dest="semantic_cuts",
+                    action="store_false",
+                    help="disable semantic cuts; keep the pure acoustic "
+                         "endpoint/pause baseline")
+    ap.add_argument("--semantic-source", choices=("auto", "asr", "model"),
+                    default="auto",
+                    help="where sentence marks come from: auto (ASR text if it "
+                         "has punctuation, else --punct-model), asr, or model "
+                         "(default auto)")
     ap.add_argument("--semantic-lookahead", type=int, default=8,
                     help="words that must remain after a candidate cut (default 8)")
     ap.add_argument("--semantic-confirm", type=int, default=2,
                     help="consecutive runs that must agree on the cut (default 2)")
     ap.add_argument("--semantic-min-chars", type=int, default=24,
                     help="do not look for a cut below this draft size (default 24)")
+    ap.add_argument("--semantic-agree-pause-ms", type=float, default=120.0,
+                    help="a pause at least this long after the sentence-final "
+                         "word makes one sighting enough (default 120 ms)")
+    ap.add_argument("--semantic-verify", dest="semantic_verify",
+                    action="store_true", default=True,
+                    help="re-check ASR sentence marks with --punct-model on the "
+                         "whole window (lookahead words included) before cutting "
+                         "(default on)")
+    ap.add_argument("--no-semantic-verify", dest="semantic_verify",
+                    action="store_false",
+                    help="trust the ASR marks without re-checking them")
     ap.add_argument("--force-pause-ms", type=float, default=600.0,
                     help="when a draft must be forced, back off to the latest "
                          "pause at least this long (default 600 ms)")
@@ -316,8 +344,16 @@ def build_parser():
                     help="leave the ASR text exactly as emitted: no sentence-end "
                          "full stop either")
 
-    ap.add_argument("--enhance", choices=["none", "spectral", "wiener"], default="none")
-    ap.add_argument("--enhance-block-ms", type=float, default=320.0)
+    ap.add_argument("--enhance", choices=["none", "spectral", "wiener", "denoise"],
+                    default="none",
+                    help="C chain: denoise (pretrained GTCRN/DPDFNet)")
+    ap.add_argument("--enhance-block-ms", type=float, default=None,
+                    help="enhancer block in ms (default 320, or 32 for denoise)")
+    ap.add_argument("--denoise-model", default=None,
+                    help="gtcrn/dpdfnet onnx path (default models/denoise/*)")
+    ap.add_argument("--denoise-kind", default="auto",
+                    choices=["auto", "gtcrn", "dpdfnet", "voxlock"])
+    ap.add_argument("--denoise-threads", type=int, default=2)
 
     ap.add_argument("--link", action="store_true")
     ap.add_argument("--link-loss", type=float, default=0.0)
@@ -349,9 +385,9 @@ def build_parser():
                     help="force a caption once a draft reaches this many characters "
                          "(default 0 = no character cap); length is then bounded by "
                          "--max-seg-seconds and sherpa's rule3")
-    ap.add_argument("--max-seg-seconds", type=float, default=15.0,
+    ap.add_argument("--max-seg-seconds", type=float, default=12.0,
                     help="force a caption once a draft has been growing this long "
-                         "(default 15 s); longer keeps a sentence together")
+                         "(default 12 s; shorter cuts latency but fragments more)")
     ap.add_argument("--roll-chars", type=int, default=ROLL_CHARS,
                     help="characters of the unfinished sentence kept visible in the "
                          "live line before the oldest words scroll off (default 240; "
@@ -850,21 +886,36 @@ def build_mt(args):
 
     if choice == "ct2":
         model = model or str(_local_ct2_dir())
+        requested_device = (args.mt_device or "auto").strip().lower()
         try:
             mt = CT2MT(
                 model_dir=model,
-                device=args.mt_device or "cpu",
-                compute_type=args.mt_compute_type,
+                device=requested_device,
+                compute_type=args.mt_compute_type or "auto",
                 beam_size=args.mt_beams,
                 intra_threads=args.mt_threads,
                 use_context=args.mt_context,
             )
         except Exception as exc:
+            # An explicit GPU request must not degrade to English-only, or a
+            # demo could "run on the GPU" while actually running on the CPU.
+            if requested_device.startswith("cuda"):
+                raise SystemExit(f"translation: CT2MT could not load on cuda -- "
+                                 f"{exc}") from exc
             say(f"translation: off -- CT2MT could not load ({exc}). "
                   "The transcript will be English-only.")
             return NullMT()
-        say(f"translation: ct2 {model} on {mt.device} "
-              f"({mt.compute_type}, beam={mt.beam_size}); torch not used")
+        try:
+            warm_s = mt.warmup()
+        except Exception as exc:
+            if mt.device == "cuda":
+                raise SystemExit(f"translation: CT2MT warm-up failed on cuda -- "
+                                 f"{exc}") from exc
+            say(f"translation: off -- CT2MT failed its warm-up ({exc}).")
+            return NullMT()
+        gpu = f", gpu={mt.cuda_name}" if mt.cuda_name else ""
+        say(f"translation: {mt.describe()}{gpu}; {model}; "
+              f"warmup {warm_s * 1000:.0f} ms; torch not used")
         return mt
 
     model = model or "Helsinki-NLP/opus-mt-en-zh"
@@ -876,13 +927,20 @@ def build_mt(args):
             num_beams=args.mt_beams,
         )
     except Exception as exc:
+        if (args.mt_device or "").strip().lower().startswith("cuda"):
+            raise SystemExit(f"translation: OpusMT could not load on cuda -- "
+                             f"{exc}") from exc
         say(f"translation: off -- OpusMT could not load ({exc}). "
               "The transcript will be English-only.")
         return NullMT()
+    try:
+        warm_s = mt.warmup()
+    except Exception as exc:
+        raise SystemExit(f"translation: OpusMT warm-up failed -- {exc}") from exc
 
     device = getattr(mt, "_device", "?")
-    say(f"translation: opus {model} on {device}; each finalized English "
-          "line gets its Chinese translation underneath")
+    say(f"translation: opus {model} on {device}; warmup {warm_s * 1000:.0f} ms; "
+          "each finalized English line gets its Chinese translation underneath")
     if device == "cpu":
         say("  note: translating on CPU blocks the pipeline for the length of "
               "each sentence; use --mt ct2 (int8, no torch) or --mt-device cuda")
@@ -899,8 +957,10 @@ def main(argv=None):
         except Exception as exc:  # noqa: BLE001
             raise SystemExit(f"cannot list audio devices: {exc}")
         return 0
-    if args.semantic_cuts and not args.punct_model:
-        raise SystemExit("--semantic-cuts needs --punct-model <dir or model.onnx>")
+    if (args.semantic_cuts and args.semantic_source == "model"
+            and not args.punct_model):
+        raise SystemExit("--semantic-source model needs --punct-model "
+                         "<dir or model.onnx>")
     live_input = bool(args.mic or args.pcm_stdin)
     if not live_input:
         if not args.video:
@@ -928,9 +988,12 @@ def main(argv=None):
         sentence_min_chars=args.sentence_min_chars,
         split_on_pauses=args.split_on_pauses,
         semantic_cuts=args.semantic_cuts,
+        semantic_source=args.semantic_source,
         semantic_lookahead_words=args.semantic_lookahead,
         semantic_confirm=args.semantic_confirm,
         semantic_min_chars=args.semantic_min_chars,
+        semantic_agree_pause_ms=args.semantic_agree_pause_ms,
+        semantic_verify=args.semantic_verify,
         force_pause_ms=args.force_pause_ms,
         force_min_chars=args.force_min_chars,
         enable_endpoint_detection=not args.no_endpoint,
@@ -973,8 +1036,19 @@ def main(argv=None):
         punct = PunctRestorer(args.punct_model)
         cfg.punct_model = punct.describe()
     if args.semantic_cuts:
-        say(f"semantic cuts: on (lookahead {cfg.semantic_lookahead_words} words, "
-              f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars)")
+        src_label = args.semantic_source
+        if src_label == "auto":
+            src_label = ("auto (ASR marks when present, else punct model)"
+                         if punct is not None else "auto (ASR marks)")
+        elif src_label == "model" and punct is None:
+            src_label = "asr (no punct model)"
+        say(f"semantic cuts: on (source {src_label}, "
+              f"lookahead {cfg.semantic_lookahead_words} words, "
+              f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars, "
+              f"agree pause {cfg.semantic_agree_pause_ms:.0f} ms, "
+              f"verify {'on' if cfg.semantic_verify and punct is not None else 'off'})")
+    else:
+        say("semantic cuts: off (acoustic endpoint/pause only)")
     # The recognizer emits no punctuation. With no punctuation model installed,
     # each committed sentence gets a full stop and nothing else -- commas
     # guessed from pauses read as wrong. Install --punct-model for real marks.
@@ -982,6 +1056,16 @@ def main(argv=None):
 
     if args.enhance == "none":
         enhancer = BypassEnhancer()
+    elif args.enhance == "denoise":
+        enhancer = SherpaDenoiser(
+            args.denoise_model or default_model_path(),
+            kind=args.denoise_kind,
+            num_threads=args.denoise_threads,
+            sample_rate=cfg.sample_rate,
+        )
+        d = enhancer.describe()
+        say(f"denoise: {d['model']} ({d['kind']}, "
+            f"delay {d['delay_ms']:.1f} ms, threads {d['threads']})")
     else:
         enhancer = SpectralSubtractionEnhancer(
             sample_rate=cfg.sample_rate, method=args.enhance
@@ -1009,8 +1093,11 @@ def main(argv=None):
             cfg.sample_rate,
         )
     if args.enhance != "none":
+        block_ms = args.enhance_block_ms
+        if block_ms is None:
+            block_ms = 32.0 if args.enhance == "denoise" else 320.0
         source = EnhancedFrameSource(
-            source, enhancer, cfg.sample_rate, block_ms=args.enhance_block_ms
+            source, enhancer, cfg.sample_rate, block_ms=block_ms
         )
 
     pipe = SubtitlePipeline(cfg, asr, mt, punct=punct)
@@ -1190,6 +1277,7 @@ def main(argv=None):
                       f"last=none ep={getattr(pipe.asr, 'endpoint_count', 0)} "
                       f"forced={getattr(pipe.asr, 'force_count', 0)} "
                       f"cuts={getattr(pipe, 'semantic_cut_count', 0)} "
+                      f"acuts={getattr(pipe, 'semantic_acoustic_cut_count', 0)} "
                       f"pcuts={getattr(pipe, 'pause_cut_count', 0)}")
             else:
                 print(f"[dbg] t={now_audio:6.2f}s events={len(events)} "
@@ -1202,6 +1290,7 @@ def main(argv=None):
                       f"ep={getattr(pipe.asr, 'endpoint_count', 0)} "
                       f"forced={getattr(pipe.asr, 'force_count', 0)} "
                       f"cuts={getattr(pipe, 'semantic_cut_count', 0)} "
+                      f"acuts={getattr(pipe, 'semantic_acoustic_cut_count', 0)} "
                       f"pcuts={getattr(pipe, 'pause_cut_count', 0)} "
                       f"draft={len(getattr(pipe, 'live_text', '') or '')}")
 
@@ -1298,6 +1387,7 @@ def main(argv=None):
               f"forced={getattr(pipe.asr, 'force_count', 0)} "
               f"streams={getattr(pipe.asr, 'stream_count', 0)} "
               f"semantic_cuts={getattr(pipe, 'semantic_cut_count', 0)} "
+              f"(acoustic {getattr(pipe, 'semantic_acoustic_cut_count', 0)}) "
               f"pause_cuts={getattr(pipe, 'pause_cut_count', 0)}")
     return 0
 

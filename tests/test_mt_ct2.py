@@ -71,10 +71,21 @@ class _FakeTokenizer:
         return out.replace("▁", "").strip()
 
 
-def _fake_modules(translator_cls=None, tokenizer_cls=None):
+def _fake_modules(translator_cls=None, tokenizer_cls=None, cuda_devices=0,
+                  cuda_types=None):
     ct2 = types.ModuleType("ctranslate2")
     ct2.__version__ = "9.9.9"
     ct2.Translator = translator_cls or _FakeTranslator
+    ct2.get_cuda_device_count = lambda: cuda_devices
+    types_by_device = {
+        "cpu": {"int8", "int8_float32", "float32"},
+        "cuda": set(cuda_types if cuda_types is not None else
+                    {"int8", "int8_float16", "int8_float32", "float16",
+                     "float32"}),
+    }
+    ct2.get_supported_compute_types = lambda device="cpu": set(
+        types_by_device.get(device, set())
+    )
     tf = types.ModuleType("transformers")
     tf.MarianTokenizer = tokenizer_cls or _FakeTokenizer
     return {"ctranslate2": ct2, "transformers": tf}
@@ -158,6 +169,64 @@ class CT2MTTest(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("pip install ctranslate2", message)
         self.assertIn("torch is not required", message)
+
+    # -- device / compute type resolution (GPU adaptation) ------------------
+
+    def test_auto_uses_cuda_when_a_device_is_reported(self):
+        with mock.patch.dict(sys.modules, _fake_modules(cuda_devices=1)):
+            mt = CT2MT(model_dir=str(self.model_dir))
+        translator = _FakeTranslator.last
+        self.assertEqual(mt.device, "cuda")
+        self.assertEqual(mt.compute_type, "int8_float16")
+        self.assertEqual(translator.kwargs["device"], "cuda")
+        self.assertEqual(translator.kwargs["compute_type"], "int8_float16")
+
+    def test_auto_stays_on_cpu_without_a_cuda_device(self):
+        mt = self._build()
+        self.assertEqual(mt.device, "cpu")
+        self.assertEqual(mt.compute_type, "int8")
+
+    def test_explicit_cuda_without_a_device_explains_the_build(self):
+        with mock.patch.dict(sys.modules, _fake_modules(cuda_devices=0)):
+            with self.assertRaises(RuntimeError) as ctx:
+                CT2MT(model_dir=str(self.model_dir), device="cuda")
+        message = str(ctx.exception)
+        self.assertIn("WITH_CUDA", message)
+        self.assertIn("build_ct2_cuda.sh", message)
+
+    def test_unsupported_compute_type_lists_what_the_build_supports(self):
+        modules = _fake_modules(cuda_devices=1, cuda_types={"float16"})
+        with mock.patch.dict(sys.modules, modules):
+            with self.assertRaises(RuntimeError) as ctx:
+                CT2MT(model_dir=str(self.model_dir), device="cuda",
+                      compute_type="int8")
+        self.assertIn("float16", str(ctx.exception))
+
+    def test_cpu_build_error_hint_points_at_the_cuda_build(self):
+        class _Boom(_FakeTranslator):
+            def __init__(self, *a, **k):
+                raise RuntimeError(
+                    "This CTranslate2 package was not compiled with CUDA support"
+                )
+
+        modules = _fake_modules(translator_cls=_Boom, cuda_devices=1)
+        with mock.patch.dict(sys.modules, modules):
+            with self.assertRaises(RuntimeError) as ctx:
+                CT2MT(model_dir=str(self.model_dir), device="cuda")
+        self.assertIn("WITH_CUDA", str(ctx.exception))
+
+    def test_describe_names_device_and_compute_type(self):
+        mt = self._build(device="cpu", compute_type="int8")
+        text = mt.describe()
+        self.assertIn("cpu", text)
+        self.assertIn("int8", text)
+        self.assertIn("beam=4", text)
+
+    def test_warmup_translates_once(self):
+        mt = self._build(device="cpu", compute_type="int8")
+        self.assertEqual(_FakeTranslator.last.calls, [])
+        mt.warmup()
+        self.assertEqual(len(_FakeTranslator.last.calls), 1)
 
 
 if __name__ == "__main__":

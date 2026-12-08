@@ -8,9 +8,34 @@ from __future__ import annotations
 
 import math
 import os
+import sys
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
+
+
+def cuda_device_name() -> str:
+    """Best-effort GPU name for the startup log, without importing torch.
+
+    On the Jetson the device tree carries the board name, which is what the
+    report's hardware section needs. On a desktop, torch is only consulted if
+    it is already loaded (the OpusMT backend), so this never pays a multi-second
+    torch import on the ct2 path.
+    """
+    try:
+        with open("/proc/device-tree/model", "rb") as fh:
+            return fh.read().decode("utf-8", "ignore").replace("\x00", "").strip()
+    except OSError:
+        pass
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                return str(torch.cuda.get_device_name(0))
+        except Exception:
+            pass
+    return ""
 
 
 class MTBackend(ABC):
@@ -139,9 +164,15 @@ class OpusMT(MTBackend):
                 confidence = 1.0
         return zh, confidence
 
+    def warmup(self, text: str = "Warm up the decoder.") -> float:
+        """Translate one throwaway sentence; the first call loads kernels."""
+        started = time.perf_counter()
+        self.translate(text)
+        return time.perf_counter() - started
+
 
 class CT2MT(MTBackend):
-    """Opus/Marian MT served by CTranslate2 (CPU int8 by default).
+    """Opus/Marian MT served by CTranslate2 (CPU int8 or CUDA).
 
     The Marian weights are converted once to the CTranslate2 format with
     ``scripts/convert_mt_ct2.py``. That directory is portable, so the model is
@@ -150,16 +181,23 @@ class CT2MT(MTBackend):
     imported -- torch stays out of the hot path, which is the whole point of
     the Jetson deployment.
 
-    ``beam_size`` 4 matches OpusMT's default. ``intra_threads=0`` lets
-    CTranslate2 pick a thread count; on the Orin Nano set it to the number of
-    physical cores (6) if the pipeline competes with ASR.
+    ``device="auto"`` uses the GPU when this CTranslate2 build reports a CUDA
+    device, otherwise the CPU. An explicit ``device="cuda"`` on a CPU-only
+    package raises with build instructions instead of silently falling back:
+    a run that claims to be on the GPU must actually be on the GPU. On CUDA
+    the default compute type is ``int8_float16`` (int8 weights, fp16 math),
+    which is the usual speed/quality point for Jetson.
+
+    ``beam_size`` 4 matches OpusMT's default. ``intra_threads`` only matters
+    on the CPU path; on the Orin Nano set it to the physical core count if the
+    pipeline competes with ASR.
     """
 
     def __init__(
         self,
         model_dir: str = "models/opus-mt-en-zh-ct2",
-        device: str = "cpu",
-        compute_type: str = "int8",
+        device: str = "auto",
+        compute_type: str = "auto",
         beam_size: int = 4,
         max_decoding_length: int = 256,
         use_context: bool = False,
@@ -203,20 +241,118 @@ class CT2MT(MTBackend):
             ) from exc
 
         self.model_dir = str(model_dir)
-        self.device = device or "cpu"
-        self.compute_type = compute_type or "int8"
+        self.ct2_version = getattr(ctranslate2, "__version__", "?")
+        self.cuda_devices = self._count_cuda_devices(ctranslate2)
+        self.device = self._resolve_device(device)
+        self.compute_type = self._resolve_compute_type(ctranslate2, compute_type)
+        self.cuda_name = cuda_device_name() if self.device == "cuda" else ""
         self.beam_size = max(1, int(beam_size))
         self.max_decoding_length = int(max_decoding_length)
         self.use_context = bool(use_context)
         self.intra_threads = max(0, int(intra_threads))
         self.inter_threads = max(1, int(inter_threads))
-        self._translator = ctranslate2.Translator(
-            self.model_dir,
-            device=self.device,
-            compute_type=self.compute_type,
-            inter_threads=self.inter_threads,
-            intra_threads=self.intra_threads,
-        )
+        try:
+            self._translator = ctranslate2.Translator(
+                self.model_dir,
+                device=self.device,
+                compute_type=self.compute_type,
+                inter_threads=self.inter_threads,
+                intra_threads=self.intra_threads,
+            )
+        except Exception as exc:  # pragma: no cover - depends on the machine
+            raise RuntimeError(
+                f"CTranslate2 could not start on device={self.device!r} "
+                f"compute_type={self.compute_type!r}: {exc}"
+                + self._translator_failure_hint(str(exc))
+            ) from exc
+
+    @staticmethod
+    def _count_cuda_devices(ctranslate2) -> int:
+        try:
+            return int(ctranslate2.get_cuda_device_count())
+        except Exception:
+            return 0
+
+    def _resolve_device(self, requested: Optional[str]) -> str:
+        choice = (requested or "auto").strip().lower()
+        if choice in ("", "auto"):
+            return "cuda" if self.cuda_devices > 0 else "cpu"
+        if choice.startswith("cuda"):
+            if self.cuda_devices <= 0:
+                raise RuntimeError(
+                    "device='cuda' was requested but this CTranslate2 build "
+                    "reports no CUDA device.\n"
+                    "Check the build:  python -c \"import ctranslate2; "
+                    "print(ctranslate2.get_cuda_device_count())\"\n"
+                    "The aarch64 wheel on PyPI is CPU-only; on the Jetson "
+                    "build from source with:\n"
+                    "  cmake .. -DWITH_CUDA=ON -DWITH_CUDNN=ON -DWITH_MKL=OFF "
+                    "-DOPENMP_RUNTIME=COMP -DCMAKE_CUDA_ARCHITECTURES=87\n"
+                    "  scripts/build_ct2_cuda.sh automates this. Until then "
+                    "use --mt-device cpu."
+                )
+            return "cuda"
+        if choice == "cpu":
+            return "cpu"
+        raise ValueError(f"unknown MT device {requested!r}; use auto, cpu or cuda")
+
+    def _resolve_compute_type(self, ctranslate2, requested: Optional[str]) -> str:
+        choice = (requested or "auto").strip().lower()
+        try:
+            supported = set(ctranslate2.get_supported_compute_types(self.device))
+        except Exception:
+            # CPU-only builds and test doubles may not expose the list; trust
+            # the caller rather than inventing a restriction.
+            supported = None
+        if choice in ("", "auto"):
+            if self.device == "cuda":
+                for candidate in ("int8_float16", "int8_float32", "float16",
+                                  "float32"):
+                    if supported is None or candidate in supported:
+                        return candidate
+                return "float32"
+            return "int8"
+        if supported is not None and choice not in supported:
+            raise RuntimeError(
+                f"compute_type={choice!r} is not supported on {self.device} by "
+                f"this CTranslate2 build (supported: "
+                f"{', '.join(sorted(supported))}). int8 math on the GPU needs a "
+                "CUDA build; on the CPU use int8, on the GPU prefer "
+                "int8_float16."
+            )
+        return choice
+
+    @staticmethod
+    def _translator_failure_hint(message: str) -> str:
+        low = message.lower()
+        if "not compiled with cuda" in low or ("cuda" in low and "support" in low):
+            return ("\nThis package was compiled without CUDA. Rebuild it with "
+                    "-DWITH_CUDA=ON -DWITH_CUDNN=ON (scripts/build_ct2_cuda.sh) "
+                    "or run with --mt-device cpu.")
+        if "cublas" in low or "cudnn" in low:
+            return ("\ncuBLAS/cuDNN failed to initialise. Export "
+                    "LD_LIBRARY_PATH=/usr/local/cuda/lib64 and make sure pip's "
+                    "nvidia-cublas-cu12 is not shadowing JetPack's system copy.")
+        if "out of memory" in low or "alloc" in low:
+            return ("\nNot enough GPU memory: try --mt-compute-type "
+                    "int8_float16, a smaller beam size, or --mt-device cpu.")
+        return ""
+
+    def describe(self) -> str:
+        threads = self.intra_threads or "auto"
+        return (f"ct2 {self.ct2_version} {self.device} {self.compute_type} "
+                f"beam={self.beam_size} threads={threads}")
+
+    def warmup(self, text: str = "Warm up the decoder.") -> float:
+        """Translate one throwaway sentence; returns the cost in seconds.
+
+        The first CUDA call pays kernel loading and workspace allocation, which
+        would otherwise land on the first real caption inside the latency
+        budget. Callers run this right after construction and log the result.
+        """
+        started = time.perf_counter()
+        self.translate(text)
+        return time.perf_counter() - started
 
     def translate(self, text_en: str, context: Sequence[str] = ()) -> Tuple[str, float]:
         text = (text_en or "").strip()

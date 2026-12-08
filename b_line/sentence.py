@@ -59,6 +59,32 @@ def _split_on_punctuation(text: str) -> List[str]:
     return out
 
 
+def split_sentence_units(text: str, min_words: int = 2) -> List[str]:
+    """One sentence per piece, split at the marks already in ``text``.
+
+    Used at emit time on a *committed* caption: the recognizer or the
+    punctuation model has now seen the whole utterance, so its marks are the
+    best evidence available, and a slice that ended up holding two or three
+    sentences becomes two or three captions. Only terminal marks split --
+    no length cap, no marker words -- and a piece shorter than ``min_words``
+    is glued to its neighbour so a stray "Spy." never becomes a caption.
+    """
+    t = " ".join((text or "").split())
+    if not t:
+        return []
+    parts = [p.strip() for p in _split_on_punctuation(t) if p.strip()]
+    merged: List[str] = []
+    for p in parts:
+        if merged and len(p.split()) < min_words:
+            merged[-1] = f"{merged[-1]} {p}"
+        else:
+            merged.append(p)
+    if len(merged) > 1 and len(merged[0].split()) < min_words:
+        merged[1] = f"{merged[0]} {merged[1]}"
+        merged.pop(0)
+    return merged
+
+
 def _split_on_markers(text: str, min_chars: int) -> List[str]:
     cuts = []
     for m in _MARKERS.finditer(text):

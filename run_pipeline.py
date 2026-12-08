@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Run the A/B subtitle pipeline on an audio stream.
+"""Run the A/B/C subtitle pipeline on an audio stream.
 
-A and B share one path and differ only in `--enhance`:
+All three share one path and differ only in `--enhance`:
   A: --enhance none
   B: --enhance spectral (or wiener)
+  C: --enhance denoise (pretrained causal model via sherpa-onnx)
 
 Examples:
   python run_pipeline.py --synth --enhance none --link --link-loss 0.05
   python run_pipeline.py --synth --enhance spectral --link --link-loss 0.05
+  python run_pipeline.py --wav in.wav --asr sherpa --mt ct2 \
+      --enhance denoise --denoise-model models/denoise/dpdfnet2.onnx \
+      --video-out out.mp4 --out run.json
   python run_pipeline.py --wav in.wav --script script.json --asr sherpa \
       --asr-model-dir models/sherpa-en --mt opus --enhance spectral \
       --video-out out.mp4 --out run.json
@@ -22,7 +26,9 @@ from pathlib import Path
 
 from a_line.enhance import (
     BypassEnhancer,
+    SherpaDenoiser,
     SpectralSubtractionEnhancer,
+    default_model_path,
 )
 from a_line.enhance.source import EnhancedFrameSource
 from a_line.link import LinkConfig, LinkSource
@@ -155,13 +161,16 @@ def probe_mic(src, seconds: float) -> None:
 def build_enhancer(args, cfg: BLineConfig):
     if args.enhance == "none":
         return BypassEnhancer()
-    if args.enhance == "spectral":
+    if args.enhance in ("spectral", "wiener"):
         return SpectralSubtractionEnhancer(
-            sample_rate=cfg.sample_rate, method="spectral"
+            sample_rate=cfg.sample_rate, method=args.enhance
         )
-    if args.enhance == "wiener":
-        return SpectralSubtractionEnhancer(
-            sample_rate=cfg.sample_rate, method="wiener"
+    if args.enhance == "denoise":
+        return SherpaDenoiser(
+            args.denoise_model or default_model_path(),
+            kind=args.denoise_kind,
+            num_threads=args.denoise_threads,
+            sample_rate=cfg.sample_rate,
         )
     raise SystemExit(f"unknown enhancement: {args.enhance}")
 
@@ -212,8 +221,8 @@ def build_mt(args):
     if args.mt == "ct2":
         return CT2MT(
             model_dir=args.mt_model or _default_ct2_dir(),
-            device=args.mt_device or "cpu",
-            compute_type=args.mt_compute_type,
+            device=args.mt_device or "auto",
+            compute_type=args.mt_compute_type or "auto",
             beam_size=args.mt_beams,
             intra_threads=args.mt_threads,
             use_context=args.mt_context,
@@ -262,9 +271,9 @@ def main(argv=None):
     ap.add_argument("--max-seg-chars", type=int, default=0,
                     help="force a caption at this many draft characters "
                          "(default 0 = no character cap)")
-    ap.add_argument("--max-seg-seconds", type=float, default=15.0,
+    ap.add_argument("--max-seg-seconds", type=float, default=12.0,
                     help="force a caption once a draft has been growing this long "
-                         "(default 15 s; pass 6 for tighter latency evidence)")
+                         "(default 12 s; pass 5 for tighter latency evidence)")
     ap.add_argument("--sentence-gap-ms", type=float, default=800.0,
                     help="with --split-on-pauses: word gap that counts as a "
                          "sentence boundary")
@@ -274,9 +283,16 @@ def main(argv=None):
                     help="split a committed draft at pauses inside it (off by "
                          "default: one draft run = one caption)")
 
-    ap.add_argument("--enhance", choices=["none", "spectral", "wiener"],
-                    default="none", help="A=none, B=spectral/wiener")
-    ap.add_argument("--enhance-block-ms", type=float, default=320.0)
+    ap.add_argument("--enhance", choices=["none", "spectral", "wiener", "denoise"],
+                    default="none",
+                    help="A=none, B=spectral/wiener, C=denoise (pretrained)")
+    ap.add_argument("--enhance-block-ms", type=float, default=None,
+                    help="enhancer block in ms (default 320, or 32 for denoise)")
+    ap.add_argument("--denoise-model", default=None,
+                    help="gtcrn/dpdfnet onnx path (default models/denoise/*)")
+    ap.add_argument("--denoise-kind", default="auto",
+                    choices=["auto", "gtcrn", "dpdfnet", "voxlock"])
+    ap.add_argument("--denoise-threads", type=int, default=2)
 
     ap.add_argument("--link", action="store_true", help="wrap the source in a packet link")
     ap.add_argument("--link-packet-ms", type=float, default=20.0)
@@ -316,9 +332,11 @@ def main(argv=None):
                     help="model directory; the default depends on --mt "
                          "(models/opus-mt-en-zh-ct2 for ct2, "
                          "Helsinki-NLP/opus-mt-en-zh for opus)")
-    ap.add_argument("--mt-device", default=None)
-    ap.add_argument("--mt-compute-type", default="int8",
-                    help="ct2 weights (default: int8)")
+    ap.add_argument("--mt-device", default=None,
+                    help="auto (default), cpu or cuda for the ct2 backend")
+    ap.add_argument("--mt-compute-type", default="auto",
+                    help="ct2 weights (default: auto -- int8 on cpu, "
+                         "int8_float16 on cuda)")
     ap.add_argument("--mt-threads", type=int, default=0,
                     help="ct2 intra-op threads (0 = auto; 4-6 on the Orin Nano)")
     ap.add_argument("--mt-beams", type=int, default=4,
@@ -328,15 +346,32 @@ def main(argv=None):
                     help="punctuation model: a directory or a .onnx file. A dir "
                          "containing bpe.vocab uses the online English CNN-BiLSTM; "
                          "anything else uses the offline zh+en CT-Transformer")
-    ap.add_argument("--semantic-cuts", action="store_true",
-                    help="commit a caption when a stable sentence end appears "
-                         "inside the draft (needs --punct-model)")
+    ap.add_argument("--semantic-cuts", dest="semantic_cuts", action="store_true",
+                    default=True,
+                    help="commit a caption when a sentence end appears inside "
+                         "the draft (default on; semantic + acoustic)")
+    ap.add_argument("--no-semantic-cuts", dest="semantic_cuts",
+                    action="store_false",
+                    help="disable semantic cuts; keep the pure acoustic baseline")
+    ap.add_argument("--semantic-source", choices=("auto", "asr", "model"),
+                    default="auto",
+                    help="where sentence marks come from (default auto)")
     ap.add_argument("--semantic-lookahead", type=int, default=8,
                     help="words that must remain after a candidate cut (default 8)")
     ap.add_argument("--semantic-confirm", type=int, default=2,
                     help="consecutive runs that must agree on the cut (default 2)")
     ap.add_argument("--semantic-min-chars", type=int, default=24,
                     help="do not look for a cut below this draft size (default 24)")
+    ap.add_argument("--semantic-agree-pause-ms", type=float, default=120.0,
+                    help="pause after the sentence-final word that makes one "
+                         "sighting enough (default 120 ms)")
+    ap.add_argument("--semantic-verify", dest="semantic_verify",
+                    action="store_true", default=True,
+                    help="re-check ASR sentence marks with --punct-model on the "
+                         "whole window before cutting (default on)")
+    ap.add_argument("--no-semantic-verify", dest="semantic_verify",
+                    action="store_false",
+                    help="trust the ASR marks without re-checking them")
     ap.add_argument("--force-pause-ms", type=float, default=600.0,
                     help="when a draft must be forced, back off to the latest "
                          "pause at least this long (default 600 ms)")
@@ -349,8 +384,10 @@ def main(argv=None):
                     help="length of the generated test video (0 = stream duration)")
     ap.add_argument("--font", help="path to a CJK font for burning subtitles")
     args = ap.parse_args(argv)
-    if args.semantic_cuts and not args.punct_model:
-        raise SystemExit("--semantic-cuts needs --punct-model <dir or model.onnx>")
+    if (args.semantic_cuts and args.semantic_source == "model"
+            and not args.punct_model):
+        raise SystemExit("--semantic-source model needs --punct-model "
+                         "<dir or model.onnx>")
 
     if args.asr == "sherpa":
         if not args.asr_model_dir:
@@ -373,9 +410,12 @@ def main(argv=None):
         sentence_min_chars=args.sentence_min_chars,
         split_on_pauses=args.split_on_pauses,
         semantic_cuts=args.semantic_cuts,
+        semantic_source=args.semantic_source,
         semantic_lookahead_words=args.semantic_lookahead,
         semantic_confirm=args.semantic_confirm,
         semantic_min_chars=args.semantic_min_chars,
+        semantic_agree_pause_ms=args.semantic_agree_pause_ms,
+        semantic_verify=args.semantic_verify,
         force_pause_ms=args.force_pause_ms,
         force_min_chars=args.force_min_chars,
         enable_endpoint_detection=not args.no_endpoint,
@@ -397,16 +437,20 @@ def main(argv=None):
     if link_cfg is not None:
         source = LinkSource(source, link_cfg, cfg.sample_rate)
 
+    enhance_block_ms = args.enhance_block_ms
+    if enhance_block_ms is None:
+        enhance_block_ms = 32.0 if args.enhance == "denoise" else 320.0
     enhancer = build_enhancer(args, cfg)
     if args.enhance != "none":
         source = EnhancedFrameSource(
             source,
             enhancer,
             cfg.sample_rate,
-            block_ms=args.enhance_block_ms,
+            block_ms=enhance_block_ms,
         )
     enhance_delay_ms = float(getattr(enhancer, "algorithmic_delay_ms", 0.0))
-    enhance_block_ms = args.enhance_block_ms if args.enhance != "none" else 0.0
+    if args.enhance == "none":
+        enhance_block_ms = 0.0
 
     asr = build_asr(args, cfg, entries)
     if args.asr == "sherpa":
@@ -419,14 +463,40 @@ def main(argv=None):
         mt = build_mt(args)
     except Exception as exc:
         raise SystemExit(f"cannot build MT backend {args.mt!r}: {exc}")
+    if args.mt in ("ct2", "opus"):
+        try:
+            warm_s = mt.warmup()
+        except Exception as exc:
+            raise SystemExit(f"the MT backend failed its warm-up: {exc}")
+        if args.mt == "ct2":
+            gpu = f" gpu={mt.cuda_name}" if getattr(mt, "cuda_name", "") else ""
+            print(f"translation: {mt.describe()}{gpu}; {args.mt_model or _default_ct2_dir()}")
+            cfg.mt_model = (f"{mt_snapshot}@{mt.device}:{mt.compute_type}"
+                            f"/b{mt.beam_size}")
+        else:
+            print(f"translation: opus on {getattr(mt, '_device', '?')}; "
+                  f"beams={mt.num_beams}")
+            cfg.mt_model = f"{mt_snapshot}@{getattr(mt, '_device', '?')}"
+        print(f"translation warm-up: {warm_s * 1000:.0f} ms")
     punct = None
     if args.punct_model:
         from b_line.punct import PunctRestorer
         punct = PunctRestorer(args.punct_model)
         cfg.punct_model = punct.describe()
     if args.semantic_cuts:
-        print(f"semantic cuts: on (lookahead {cfg.semantic_lookahead_words} words, "
-              f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars)")
+        src_label = args.semantic_source
+        if src_label == "auto":
+            src_label = ("auto (ASR marks when present, else punct model)"
+                         if punct is not None else "auto (ASR marks)")
+        elif src_label == "model" and punct is None:
+            src_label = "asr (no punct model)"
+        print(f"semantic cuts: on (source {src_label}, "
+              f"lookahead {cfg.semantic_lookahead_words} words, "
+              f"confirm {cfg.semantic_confirm}, min {cfg.semantic_min_chars} chars, "
+              f"agree pause {cfg.semantic_agree_pause_ms:.0f} ms, "
+              f"verify {'on' if cfg.semantic_verify and punct is not None else 'off'})")
+    else:
+        print("semantic cuts: off (acoustic endpoint/pause only)")
     # No punctuation model: each committed caption only gets a full stop.
     # Commas guessed from pauses read as wrong, so none are invented.
     cfg.rule_punctuation = punct is None
@@ -460,6 +530,9 @@ def main(argv=None):
     print("---")
     print("enhance:", args.enhance,
           f"(algorithmic {enhance_delay_ms:.1f} ms, block {enhance_block_ms:.1f} ms)")
+    describe = getattr(enhancer, "describe", None)
+    if describe is not None:
+        print("denoise:", json.dumps(describe(), ensure_ascii=False))
     if link_cfg is not None:
         print("link:", json.dumps(asdict(link_cfg), ensure_ascii=False))
     print("config_hash:", cfg.freeze())
@@ -470,6 +543,8 @@ def main(argv=None):
             "forced": getattr(asr, "force_count", 0),
             "streams": getattr(asr, "stream_count", 0),
             "semantic_cuts": getattr(pipe, "semantic_cut_count", 0),
+            "semantic_acoustic_cuts": getattr(
+                pipe, "semantic_acoustic_cut_count", 0),
             "pause_cuts": getattr(pipe, "pause_cut_count", 0),
         }))
 
@@ -481,6 +556,8 @@ def main(argv=None):
                 "enhance": args.enhance,
                 "enhance_delay_ms": enhance_delay_ms,
                 "enhance_block_ms": enhance_block_ms,
+                "enhance_detail": (enhancer.describe()
+                                   if hasattr(enhancer, "describe") else None),
                 "link": asdict(link_cfg) if link_cfg is not None else None,
                 "events": [e.to_dict() for e in events],
                 "metrics": met,
