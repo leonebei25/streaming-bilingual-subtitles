@@ -290,10 +290,12 @@ def build_parser():
     ap.add_argument("--mt-model", default=None,
                     help="model directory (default: models/opus-mt-en-zh-ct2 "
                          "for ct2, models/opus-mt-en-zh for opus)")
-    ap.add_argument("--mt-device", default=None, help="cpu (default) or cuda")
-    ap.add_argument("--mt-compute-type", default="int8",
-                    help="ct2 weights (default: int8); float32 costs speed but "
-                         "recovers a little accuracy")
+    ap.add_argument("--mt-device", default=None,
+                    help="auto (default: cuda when the CTranslate2 build has a "
+                         "CUDA device, else cpu), cpu, or cuda")
+    ap.add_argument("--mt-compute-type", default="auto",
+                    help="ct2 weights: auto (int8 on cpu, int8_float16 on "
+                         "cuda), int8, int8_float16, float16, float32")
     ap.add_argument("--mt-threads", type=int, default=0,
                     help="ct2 intra-op threads (0 = auto; 4-6 on the Orin Nano)")
     ap.add_argument("--mt-beams", type=int, default=4,
@@ -884,21 +886,36 @@ def build_mt(args):
 
     if choice == "ct2":
         model = model or str(_local_ct2_dir())
+        requested_device = (args.mt_device or "auto").strip().lower()
         try:
             mt = CT2MT(
                 model_dir=model,
-                device=args.mt_device or "cpu",
-                compute_type=args.mt_compute_type,
+                device=requested_device,
+                compute_type=args.mt_compute_type or "auto",
                 beam_size=args.mt_beams,
                 intra_threads=args.mt_threads,
                 use_context=args.mt_context,
             )
         except Exception as exc:
+            # An explicit GPU request must not degrade to English-only, or a
+            # demo could "run on the GPU" while actually running on the CPU.
+            if requested_device.startswith("cuda"):
+                raise SystemExit(f"translation: CT2MT could not load on cuda -- "
+                                 f"{exc}") from exc
             say(f"translation: off -- CT2MT could not load ({exc}). "
                   "The transcript will be English-only.")
             return NullMT()
-        say(f"translation: ct2 {model} on {mt.device} "
-              f"({mt.compute_type}, beam={mt.beam_size}); torch not used")
+        try:
+            warm_s = mt.warmup()
+        except Exception as exc:
+            if mt.device == "cuda":
+                raise SystemExit(f"translation: CT2MT warm-up failed on cuda -- "
+                                 f"{exc}") from exc
+            say(f"translation: off -- CT2MT failed its warm-up ({exc}).")
+            return NullMT()
+        gpu = f", gpu={mt.cuda_name}" if mt.cuda_name else ""
+        say(f"translation: {mt.describe()}{gpu}; {model}; "
+              f"warmup {warm_s * 1000:.0f} ms; torch not used")
         return mt
 
     model = model or "Helsinki-NLP/opus-mt-en-zh"
@@ -910,13 +927,20 @@ def build_mt(args):
             num_beams=args.mt_beams,
         )
     except Exception as exc:
+        if (args.mt_device or "").strip().lower().startswith("cuda"):
+            raise SystemExit(f"translation: OpusMT could not load on cuda -- "
+                             f"{exc}") from exc
         say(f"translation: off -- OpusMT could not load ({exc}). "
               "The transcript will be English-only.")
         return NullMT()
+    try:
+        warm_s = mt.warmup()
+    except Exception as exc:
+        raise SystemExit(f"translation: OpusMT warm-up failed -- {exc}") from exc
 
     device = getattr(mt, "_device", "?")
-    say(f"translation: opus {model} on {device}; each finalized English "
-          "line gets its Chinese translation underneath")
+    say(f"translation: opus {model} on {device}; warmup {warm_s * 1000:.0f} ms; "
+          "each finalized English line gets its Chinese translation underneath")
     if device == "cpu":
         say("  note: translating on CPU blocks the pipeline for the length of "
               "each sentence; use --mt ct2 (int8, no torch) or --mt-device cuda")

@@ -298,6 +298,36 @@ the Jetson deployment path. `--mt auto` prefers `models/opus-mt-en-zh-ct2` when
 it exists, then `models/opus-mt-en-zh`. Latency and quality differences between
 the two are measured with `scripts/check_mt.py --backend ct2|opus`.
 
+### GPU (CUDA) translation on the Jetson
+
+`--mt-device auto` (the default) uses the GPU when the CTranslate2 build
+reports a CUDA device and stays on the CPU otherwise. An explicit
+`--mt-device cuda` never falls back silently: if the package is CPU-only the
+run stops with the build command instead of quietly "demonstrating" the GPU on
+the CPU. On CUDA the default compute type is `int8_float16`; `--mt-compute-type`
+also takes `int8`, `float16` and `float32` for the precision comparison. The
+first call pays kernel and workspace setup, so `live_demo` and `run_pipeline`
+warm the backend up once at startup and print that cost; the startup line
+records device, compute type, beam size and, on the Jetson, the board name
+from `/proc/device-tree/model`.
+
+The PyPI aarch64 wheel is CPU-only, so the GPU path needs a source build
+(JetPack 6.x already ships nvcc, cuDNN and cmake; about 30-40 minutes at
+`-j2` on an 8 GB Orin Nano):
+
+    scripts/build_ct2_cuda.sh        # clone, build, install the wheel, verify
+    export LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}
+
+    python scripts/check_mt.py --backend ct2 --compare
+    # === cpu ===  ct2 4.9.x cpu int8 beam=4 ...
+    # === cuda === ct2 4.9.x cuda int8_float16 beam=4 ...
+    # speedup cpu/cuda = ...x (mean); identical translations n/n
+
+Record device, compute type, beam, threads, mean/p95 ms per sentence, the
+speedup, whether the CPU and GPU outputs are identical, and `tegrastats` while
+the run is in flight. A GPU that loses at beam=1 is a valid measured result;
+write it down rather than leaving the requirement to a claim.
+
 A punctuation model is optional. `--punct-model` accepts an extracted directory
 or a single `.onnx` file: a directory containing `bpe.vocab` is the online
 English CNN-BiLSTM (`sherpa-onnx-online-punct-en-2024-08-06`, ~30 MB, also
